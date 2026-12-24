@@ -31,11 +31,6 @@
     <option value="util">最大利用率</option>
     <option value="equal">均分机制</option>
   </select>
-  <span class="legend" style="margin-left:auto">
-    <span><i class="sw" style="background:#2e7d32"></i>在运</span>
-    <span><i class="sw" style="background:#e65100"></i>欠供（模块不足）</span>
-    <span><i class="sw" style="background:#cf1322"></i>故障（超范围/过流）</span>
-  </span>
 </div>
 <div id="warn"></div>
 <div id="svgbox"><svg id="topo"></svg></div>
@@ -53,11 +48,8 @@ const DV_SYNC = 10, I_OPEN = 5, I_RAMP = 15; // 闭合压差<10V、断开电流<
 //   TX_SW_CTRL   : [swIdx, cmd(1合/0断), hold, I_hi, I_lo, 0, 0, 0]
 const CAN_ID = { RX_DEMAND:0x100, TX_MOD_ASSIGN:0x200, TX_SW_CTRL:0x201, TX_FAULT:0x202 };
 const CAN_RET = { OK:0, ERR_CH:1, ERR_V:2, ERR_I:3, ERR_INTERLOCK:4, ERR_MODULE:5 };
-const COL = { off:'#b8c2cc', work:'#2e7d32', fault:'#cf1322', short:'#e65100', sel:'#37474f',
-              offBg:'#f1f3f5', workBg:'#e6f4ea', faultBg:'#fff0ee', shortBg:'#fff7e6' };
-// 通道显示色：故障(超范围/过流)=红，欠供(模块不足)=橙，正常=按枪配色
-const outCol = k => faultOuts.has(k) ? COL.fault : (shortOuts.has(k) ? COL.short : null);
-const outTxt = k => faultOuts.has(k) ? COL.fault : (shortOuts.has(k) ? COL.short : null);
+const COL = { off:'#b8c2cc', work:'#2e7d32', fault:'#cf1322', sel:'#37474f',
+              offBg:'#f1f3f5', workBg:'#e6f4ea', faultBg:'#fff0ee' };
 // 每个终端一个主色（色相），A 枪取深色、B 枪取同色相浅色，便于仿真时按颜色追踪模块去向
 const TERM_HUE = [210, 30, 275, 155, 345, 48, 250, 185, 8, 310];
 const gunHue  = k => TERM_HUE[outTerm(k)-1];
@@ -134,7 +126,7 @@ let dispatchMode = 'fcfs', arrival = {}, arrivalSeq = 0;
 const DISPATCH_NAME = {fcfs:'先到先得', util:'最大利用率', equal:'均分机制'};
 let sw = {}, manualSw = {}, edgeI = {}, edgeGun = {}, bridgeOwner = {}, bridgeEdgeOwner = {};
 let allot = {}, units = [], warnings = [], selectedOut = 1;
-let faultEdges = new Set(), faultOuts = new Set(), faultMods = new Set(), shortOuts = new Set(), shortMods = new Set();
+let faultEdges = new Set(), faultOuts = new Set(), faultMods = new Set();
 let eventLog = [], preAllot = {}, preRun = {}, preWarn = [];
 let preEdgeI = {}, preEdgeV = {}, holdEdges = new Set(), preHold = new Set(), rampTimer = null;
 
@@ -272,7 +264,7 @@ function findPath(start, targets, forbidden) {
 function solve() {
   sw = {}; edgeI = {}; edgeGun = {}; bridgeOwner = {}; bridgeEdgeOwner = {};
   allot = {}; units = []; warnings = [];
-  faultEdges = new Set(); faultOuts = new Set(); faultMods = new Set(); shortOuts = new Set(); shortMods = new Set(); holdEdges = new Set();
+  faultEdges = new Set(); faultOuts = new Set(); faultMods = new Set(); holdEdges = new Set();
   const active = [];
   for (let k=1;k<=20;k++) {
     const d = demand[k];
@@ -385,7 +377,8 @@ function solve() {
     for (const u of units) while (u.got < u.need && allocOne(u)) {}
   }
   for (const u of units) {
-    if (u.got < u.need) { warnings.push(u.outs.map(outName).join('/')+' 需 '+u.need+' 块模块，仅满足 '+u.got+' 块（空闲模块不足或与在运模块电压差≥'+DV_SYNC+'V 禁止闭合）'); for (const k of u.outs) shortOuts.add(k); }
+    // 模块扫描/分配结果仅记入日志，不作为故障提示，也不改变功率路径配色
+    if (u.got < u.need) logLine(u.outs.map(outName).join('/')+' 需 '+u.need+' 块模块，仅满足 '+u.got+' 块（空闲模块不足或与在运模块电压差≥'+DV_SYNC+'V 禁止闭合）', 'scan');
     for (const k of u.outs) { sw['G'+k+'_p'] = true; sw['G'+k+'_n'] = true; }
     u.perI = u.got ? u.P/u.got*1000/u.V : 0;
   }
@@ -433,7 +426,6 @@ function solve() {
   for (const m in allot) {
     const a = allot[m];
     if (a.outs.some(k=>faultOuts.has(k)) || a.path.some(e=>faultEdges.has(e))) faultMods.add(Number(m));
-    else if (a.outs.some(k=>shortOuts.has(k))) shortMods.add(Number(m));
   }
   // 记录相对上一帧的变化（需求、启停、并枪、模块切入/退出/转供、告警）
   for (let k=1;k<=20;k++) {
@@ -626,8 +618,8 @@ function drawVSwitch(x, y1, y2, key, label, active, cur) {
 // 单极横向接触器（端子枪正/负极各一只，与模块正负极同尺寸；横线走上层）
 function drawHSwitch(x1, x2, y, key, label, active, cur) {
   const k = +key.slice(1).split('_')[0];
-  const oc = outCol(k), closed = !!sw[key];
-  const col = oc || (closed ? gunCol(k) : COL.off);
+  const fault = faultOuts.has(k), closed = !!sw[key];
+  const col = fault ? COL.fault : (closed ? gunCol(k) : COL.off);
   const cx = (x1 + x2)/2, a = cx - SW.half, b = cx + SW.half;
   hLine(x1, a, y, col, SW.lead);
   if (closed) hLine(a, b, y, col, SW.closed);
@@ -635,8 +627,8 @@ function drawHSwitch(x1, x2, y, key, label, active, cur) {
   hLine(b, x2, y, col, SW.lead);
   dot(x1, y, closed ? col : '#555');
   dot(x2, y, closed ? col : '#555');
-  txt(cx, label==='+' ? y-3 : y+9, label, 6.5, oc || (closed ? gunTxt(k) : '#888'), 'middle', LY.txt);
-  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, oc || gunTxt(k), 'end', LY.txt);
+  txt(cx, label==='+' ? y-3 : y+9, label, 6.5, fault ? COL.fault : (closed ? gunTxt(k) : '#888'), 'middle', LY.txt);
+  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, fault ? COL.fault : gunTxt(k), 'end', LY.txt);
   const hit = el('rect', {x:x1, y:y-4, width:x2-x1, height:8, fill:'transparent', style:'cursor:pointer'}, LY.txt);
   hit.onclick = () => toggleSw(key);
 }
@@ -719,8 +711,7 @@ function drawOutputWires(selUnit, units) {
     const sy = busY(r,j), ty = gunPlusY(t,gi), cx = chanX(k);
     const active = units.some(u=>u.outs.includes(k));
     const hi = selUnit && selUnit.outs.includes(k);
-    const oc = outCol(k);
-    const col = oc || (active ? gunCol(k) : COL.off);
+    const col = faultOuts.has(k) ? COL.fault : (active ? gunCol(k) : COL.off);
     const w = hi ? 2.6 : (active ? 2 : 1.3);
     const op = hi ? 0.95 : (active ? 0.85 : 0.7);
     // 下行走线时负极先转折、正极后转折，上行相反，保证正负极永不相交
@@ -733,7 +724,7 @@ function drawOutputWires(selUnit, units) {
       segs.push(['v', xTurn, ySrc, yDst]);
       segs.push(['h', xTurn, termX+8, yDst]);
     }
-    const layer = oc ? 3 : (hi ? 2 : (active ? 1 : 0));
+    const layer = faultOuts.has(k) ? 3 : (hi ? 2 : (active ? 1 : 0));
     wires.push({segs, col, w, op, layer});
   }
   // 同层内按优先级绘制：非工作→工作→选中/故障在上，保证工作/选中的功率线连续不被截断
@@ -798,7 +789,7 @@ function drawLog(svg) {
   const box = document.createElementNS(XHTML, 'div');
   box.setAttribute('style', 'font-family:Microsoft YaHei,sans-serif;font-size:10px;line-height:1.5;height:100%;overflow:auto;padding:2px 4px');
   const cols = {start:'#1b5e20', stop:'#888', in:'#1b5e20', out:'#888', merge:'#1565c0',
-                demand:'#ad6800', manual:'#6a1b9a', reset:'#1565c0', hold:'#ad6800', warn:COL.fault, info:'#444'};
+                demand:'#ad6800', manual:'#6a1b9a', reset:'#1565c0', hold:'#ad6800', warn:COL.fault, scan:'#ad6800', info:'#444'};
   for (const e of eventLog) {
     const row = document.createElementNS(XHTML, 'div');
     row.textContent = e.ts+'  '+e.msg;
@@ -862,10 +853,9 @@ function draw() {
     txt(20, top+2, '环'+(r+1)+' (M'+(r*6+1)+'~M'+(r*6+6)+')', 10, '#1f2d3d', 'start', LY.txt);
     for (let j=1;j<=MPR;j++) {
       const y = busY(r,j), node = N(r,j), hot = selNodes.has(node), mod = r*6+j;
-      const mFault = faultMods.has(mod), mShort = shortMods.has(mod), a = allot[mod], work = !!a;
-      const mc = mFault ? COL.fault : (mShort ? COL.short : null);
+      const mFault = faultMods.has(mod), a = allot[mod], work = !!a;
       const modGun = a ? a.outs[0] : null;
-      const busCol = mc || (work ? gunCol(modGun) : COL.off);
+      const busCol = mFault ? COL.fault : (work ? gunCol(modGun) : COL.off);
       HALO = '#fafbfc'; // 环面板底色，留白仅在交叉处断开下层纵线
       for (const off of [-RAIL, RAIL]) {
         hLine(BUS_L, BUS_R, y+off, busCol, hot?2:1.2);
@@ -876,15 +866,15 @@ function draw() {
       txt(86, y-RAIL-2, '+', 6.5, '#c62828', 'middle', LY.txt);
       txt(86, y+RAIL+6, '−', 6.5, '#1565c0', 'middle', LY.txt);
       const box = el('rect', {x:16, y:y-14, width:66, height:28, rx:3,
-        fill:mc?(mc===COL.fault?COL.faultBg:COL.shortBg):(work?gunBg(modGun):COL.offBg),
-        stroke:mc||(work?gunCol(modGun):COL.off), 'stroke-width':work?1.6:1.2}, LY.bg);
-      txt(49, y-5, 'M'+mod, 9.5, mc||'#1f2d3d', 'middle', LY.txt);
-      if (a) txt(49, y+4, a.kW.toFixed(0)+'kW/'+a.I.toFixed(0)+'A', 6.6, mc||gunTxt(modGun), 'middle', LY.txt);
+        fill:mFault?COL.faultBg:(work?gunBg(modGun):COL.offBg),
+        stroke:mFault?COL.fault:(work?gunCol(modGun):COL.off), 'stroke-width':work?1.6:1.2}, LY.bg);
+      txt(49, y-5, 'M'+mod, 9.5, mFault?COL.fault:'#1f2d3d', 'middle', LY.txt);
+      if (a) txt(49, y+4, a.kW.toFixed(0)+'kW/'+a.I.toFixed(0)+'A', 6.6, mFault?COL.fault:gunTxt(modGun), 'middle', LY.txt);
       else txt(49, y+4, '40kW', 6.8, '#888', 'middle', LY.txt);
       const ownK = j<=OPR ? outK(r,j) : null;
       // 第三行标出当前实际服务的终端/枪（借调时与“专→”不同），空闲时显示专属通道
       const serve = a ? ('→'+a.outs.map(outName).join('/')) : (ownK ? ('专→'+outName(ownK)) : '桥接');
-      txt(49, y+11, serve, a?6.4:6.2, a?(mc||gunTxt(modGun)):(ownK?'#1565c0':'#ad6800'), 'middle', LY.txt);
+      txt(49, y+11, serve, a?6.4:6.2, a?(mFault?COL.fault:gunTxt(modGun)):(ownK?'#1565c0':'#ad6800'), 'middle', LY.txt);
       if (a) {
         const tip = el('title', {}, box);
         tip.textContent = 'M'+mod+' 服务 '+a.outs.map(outName).join('/')+' '+a.V.toFixed(0)+'V/'+a.I.toFixed(0)+'A '+a.kW.toFixed(0)+'kW'+(a.path.length?('，经 '+a.path.join(',')):'');
@@ -893,7 +883,7 @@ function draw() {
         const k = ownK, u = units.find(u=>u.outs.includes(k));
         if (u) {
           const gun = u.guns.find(g=>g.k===k);
-          txt(BUS_R-4, y-8, outName(k)+' '+u.V.toFixed(0)+'V/'+gun.I.toFixed(0)+'A', 7.2, outCol(k)||gunTxt(k), 'end', LY.txt);
+          txt(BUS_R-4, y-8, outName(k)+' '+u.V.toFixed(0)+'V/'+gun.I.toFixed(0)+'A', 7.2, faultOuts.has(k)?COL.fault:gunTxt(k), 'end', LY.txt);
         } else txt(BUS_R-4, y-8, outName(k), 7.2, '#888', 'end', LY.txt);
       } else txt(BUS_R-4, y-8, '桥接B'+(r+1), 7.2, '#ad6800', 'end', LY.txt);
     }
@@ -913,8 +903,8 @@ function draw() {
     const u = units.find(u=>u.term===t);
     for (const [gi, k] of [[0,2*t-1],[1,2*t]]) {
       const gun = u ? u.guns.find(g=>g.k===k) : null;
-      const py = gunPlusY(t,gi), oc = outCol(k);
-      txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, oc||'#333', 'start', LY.txt);
+      const py = gunPlusY(t,gi), fk = faultOuts.has(k);
+      txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', LY.txt);
       const cur = gun ? gun.I : 0;
       HALO = '#fafbfc'; // 终端面板底色，留白压过下层并枪纵线
       drawHSwitch(termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k), cur);
