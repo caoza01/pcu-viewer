@@ -930,11 +930,9 @@ function draw() {
     for (const [gi, k] of [[0,2*t-1],[1,2*t]]) {
       const py = gunPlusY(t,gi), fk = faultOuts.has(k);
       txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', LY.txt);
-      if (t === 1) {
-        const gu = units.find(u=>u.outs.includes(k));
-        const outV = gu ? gu.V : 0, outI = gu ? gu.got*gu.perI : 0;
-        txt(termX+termW-8, py-9, outV.toFixed(0)+'V/'+outI.toFixed(0)+'A', 8.5, '#333', 'end', LY.txt);
-      }
+      const gu = units.find(u=>u.outs.includes(k));
+      const outV = gu ? gu.V : 0, outI = gu ? gu.got*gu.perI : 0;
+      txt(termX+termW-8, py-9, outV.toFixed(0)+'V/'+outI.toFixed(0)+'A', 8.5, '#333', 'end', LY.txt);
       HALO = '#fafbfc'; // 终端面板底色，留白压过下层并枪纵线
       drawHSwitch(termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k));
       drawHSwitch(termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k));
