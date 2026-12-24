@@ -261,10 +261,16 @@ function findPath(start, targets, forbidden) {
   return null;
 }
 
-function solve() {
-  sw = {}; edgeI = {}; edgeGun = {}; bridgeOwner = {}; bridgeEdgeOwner = {};
-  allot = {}; units = []; warnings = [];
-  faultEdges = new Set(); faultOuts = new Set(); faultMods = new Set(); holdEdges = new Set();
+// 纯函数：调度解算。显式输入状态 → 显式输出状态 + 日志事件，不触碰全局状态 / DOM / 日志 / 定时器。
+// 便于脱离界面单独测试（Node 中直接调用），也便于后续移植到 C。
+function solve(input) {
+  const { demand, arrival, dispatchMode, manualSw,
+          preEdgeI, preEdgeV, preHold, preRun, preAllot, preWarn } = input;
+  const logs = [];
+  const emit = (msg, kind) => logs.push({msg, kind:kind||'info'});
+  const sw = {}, edgeI = {}, edgeGun = {}, bridgeOwner = {}, bridgeEdgeOwner = {};
+  const allot = {}; const units = []; const warnings = [];
+  const faultEdges = new Set(), faultOuts = new Set(), faultMods = new Set(), holdEdges = new Set();
   const active = [];
   for (let k=1;k<=20;k++) {
     const d = demand[k];
@@ -378,7 +384,7 @@ function solve() {
   }
   for (const u of units) {
     // 模块扫描/分配结果仅记入日志，不作为故障提示，也不改变功率路径配色
-    if (u.got < u.need) logLine(u.outs.map(outName).join('/')+' 需 '+u.need+' 块模块，仅满足 '+u.got+' 块（空闲模块不足或与在运模块电压差≥'+DV_SYNC+'V 禁止闭合）', 'scan');
+    if (u.got < u.need) emit(u.outs.map(outName).join('/')+' 需 '+u.need+' 块模块，仅满足 '+u.got+' 块（空闲模块不足或与在运模块电压差≥'+DV_SYNC+'V 禁止闭合）', 'scan');
     for (const k of u.outs) { sw['G'+k+'_p'] = true; sw['G'+k+'_n'] = true; }
     u.perI = u.got ? u.P/u.got*1000/u.V : 0;
   }
@@ -398,55 +404,58 @@ function solve() {
         if (preEdgeV[key] !== undefined) edgeV[key] = preEdgeV[key];
         holdEdges.add(key);
         nextHold.add(key);
-        if (!preHold.has(key)) logLine('接触器 '+key+' 电流 '+preEdgeI[key].toFixed(0)+'A ≥'+I_OPEN+'A，禁止断开（降流中）', 'hold');
+        if (!preHold.has(key)) emit('接触器 '+key+' 电流 '+preEdgeI[key].toFixed(0)+'A ≥'+I_OPEN+'A，禁止断开（降流中）', 'hold');
       } else {
-        logLine('接触器 '+key+' 电流已降至 <'+I_OPEN+'A，允许断开', 'out');
+        emit('接触器 '+key+' 电流已降至 <'+I_OPEN+'A，允许断开', 'out');
       }
     }
   }
-  // 仍有待降流的接触器时，延时继续解算直到电流 < 5A 才真正断开
+  // 仍有待降流的接触器时由编排层延时重算，直到电流 < 5A 才真正断开
   const stillHolding = Object.keys(excessEdgeI).length > 0;
-  clearTimeout(rampTimer); rampTimer = null;
-  if (stillHolding) rampTimer = setTimeout(() => { IF_ModuleRequest(); draw(); }, 120);
-  preHold = nextHold;
 
   // 再叠加手动覆盖（同样受闭合/断开联锁约束）
   for (const k in manualSw) {
     if (manualSw[k]) {
       const dv = closeConflict(k, sw, allot);
-      if (dv) { const msg = '手动闭合 '+k+' 被联锁闭锁（压差 '+dv.toFixed(0)+'V ≥'+DV_SYNC+'V）'; warnings.push(msg); logLine(msg, 'warn'); continue; }
+      if (dv) { const msg = '手动闭合 '+k+' 被联锁闭锁（压差 '+dv.toFixed(0)+'V ≥'+DV_SYNC+'V）'; warnings.push(msg); emit(msg, 'warn'); continue; }
     } else if ((edgeI[k]||0) >= I_OPEN) {
-      const msg = '手动断开 '+k+' 被联锁闭锁（电流 '+(edgeI[k]||0).toFixed(0)+'A ≥'+I_OPEN+'A）'; warnings.push(msg); logLine(msg, 'warn'); continue;
+      const msg = '手动断开 '+k+' 被联锁闭锁（电流 '+(edgeI[k]||0).toFixed(0)+'A ≥'+I_OPEN+'A）'; warnings.push(msg); emit(msg, 'warn'); continue;
     }
     sw[k] = manualSw[k];
   }
-  preEdgeI = Object.assign({}, edgeI);
-  preEdgeV = Object.assign({}, edgeV);
   for (const e in edgeI) if (edgeI[e] > I_CONT_MAX + 1e-6) { warnings.push('接触器 '+e+' 电流 '+edgeI[e].toFixed(0)+'A 超过 300A'); faultEdges.add(e); }
   for (const m in allot) {
     const a = allot[m];
     if (a.outs.some(k=>faultOuts.has(k)) || a.path.some(e=>faultEdges.has(e))) faultMods.add(Number(m));
   }
   // 记录相对上一帧的变化（需求、启停、并枪、模块切入/退出/转供、告警）
+  const nextPreRun = {};
   for (let k=1;k<=20;k++) {
     const run = !!demand[k].run;
     if (run !== !!preRun[k]) {
       const d = demand[k];
-      logLine(outName(k)+' '+(run?'启动':'停止')+(run?' 需求 '+d.V+'V/'+d.I+'A':''), run?'start':'stop');
+      emit(outName(k)+' '+(run?'启动':'停止')+(run?' 需求 '+d.V+'V/'+d.I+'A':''), run?'start':'stop');
     }
-    preRun[k] = run;
+    nextPreRun[k] = run;
   }
-  const curAllot = {};
+  const nextPreAllot = {};
   for (const m in allot) {
     const sig = allot[m].outs.map(outName).join('/')+' '+allot[m].V.toFixed(0)+'V/'+allot[m].I.toFixed(0)+'A';
-    curAllot[m] = sig;
-    if (!(m in preAllot)) logLine('M'+m+' 切入 → '+sig, 'in');
-    else if (preAllot[m] !== sig) logLine('M'+m+' 转供 → '+sig, 'in');
+    nextPreAllot[m] = sig;
+    if (!(m in preAllot)) emit('M'+m+' 切入 → '+sig, 'in');
+    else if (preAllot[m] !== sig) emit('M'+m+' 转供 → '+sig, 'in');
   }
-  for (const m in preAllot) if (!(m in allot)) logLine('M'+m+' 退出', 'out');
-  preAllot = curAllot;
-  for (const w of warnings) if (!preWarn.includes(w)) logLine(w, 'warn');
-  preWarn = warnings.slice();
+  for (const m in preAllot) if (!(m in allot)) emit('M'+m+' 退出', 'out');
+  const nextPreWarn = warnings.slice();
+  for (const w of warnings) if (!preWarn.includes(w)) emit(w, 'warn');
+
+  // 显式返回全部输出状态与日志事件，不修改任何全局变量
+  return {
+    sw, edgeI, edgeGun, bridgeOwner, bridgeEdgeOwner,
+    allot, units, warnings, faultEdges, faultOuts, faultMods, holdEdges,
+    nextEdgeI: Object.assign({}, edgeI), nextEdgeV: Object.assign({}, edgeV),
+    nextHold, nextPreRun, nextPreAllot, nextPreWarn, stillHolding, logs
+  };
 }
 
 // =====================================================================
@@ -486,9 +495,28 @@ function IF_DemandRequest(req) {
   return {ret:CAN_RET.OK, ch, V, I, run};
 }
 
+// 编排层：汇集输入状态 → 调用纯函数 solve() → 写回状态、输出日志、管理降流定时器
+// 所有副作用集中在此，solve() 保持无副作用
+function applySolve() {
+  const r = solve({
+    demand, arrival, dispatchMode, manualSw,
+    preEdgeI, preEdgeV, preHold, preRun, preAllot, preWarn
+  });
+  sw = r.sw; edgeI = r.edgeI; edgeGun = r.edgeGun;
+  bridgeOwner = r.bridgeOwner; bridgeEdgeOwner = r.bridgeEdgeOwner;
+  allot = r.allot; units = r.units; warnings = r.warnings;
+  faultEdges = r.faultEdges; faultOuts = r.faultOuts; faultMods = r.faultMods; holdEdges = r.holdEdges;
+  preEdgeI = r.nextEdgeI; preEdgeV = r.nextEdgeV; preHold = r.nextHold;
+  preRun = r.nextPreRun; preAllot = r.nextPreAllot; preWarn = r.nextPreWarn;
+  for (const it of r.logs) logLine(it.msg, it.kind);
+  clearTimeout(rampTimer); rampTimer = null;
+  if (r.stillHolding) rampTimer = setTimeout(() => { IF_ModuleRequest(); draw(); }, 120);
+  return r;
+}
+
 // 模块申请接口：依据需求表求解模块分配与接触器状态，产出下行 CAN 帧
 function IF_ModuleRequest() {
-  solve();
+  applySolve();
   return {ret:CAN_RET.OK, modFrames:IF_GetModAssignFrames(), swFrames:IF_GetSwCtrlFrames(), warnings:warnings.slice()};
 }
 
