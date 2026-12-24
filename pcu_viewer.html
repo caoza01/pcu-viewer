@@ -644,7 +644,7 @@ function drawVSwitch(x, y1, y2, key, label, active, cur) {
   hit.onclick = () => toggleSw(key);
 }
 // 单极横向接触器（端子枪正/负极各一只，与模块正负极同尺寸；横线走上层）
-function drawHSwitch(x1, x2, y, key, label, active, cur) {
+function drawHSwitch(x1, x2, y, key, label, active) {
   const k = +key.slice(1).split('_')[0];
   const fault = faultOuts.has(k), closed = !!sw[key];
   const col = fault ? COL.fault : (closed ? gunCol(k) : COL.off);
@@ -656,7 +656,6 @@ function drawHSwitch(x1, x2, y, key, label, active, cur) {
   dot(x1, y, closed ? col : '#555');
   dot(x2, y, closed ? col : '#555');
   txt(cx, label==='+' ? y-3 : y+9, label, 6.5, fault ? COL.fault : (closed ? gunTxt(k) : '#888'), 'middle', LY.txt);
-  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, fault ? COL.fault : gunTxt(k), 'end', LY.txt);
   const hit = el('rect', {x:x1, y:y-4, width:x2-x1, height:8, fill:'transparent', style:'cursor:pointer'}, LY.txt);
   hit.onclick = () => toggleSw(key);
 }
@@ -928,9 +927,7 @@ function draw() {
   for (let t=1;t<=10;t++) {
     const top = termTop(t);
     txt(termX+termW/2, top+10, '双枪终端 T'+t, 9, '#1f2d3d', 'middle', LY.txt);
-    const u = units.find(u=>u.term===t);
     for (const [gi, k] of [[0,2*t-1],[1,2*t]]) {
-      const gun = u ? u.guns.find(g=>g.k===k) : null;
       const py = gunPlusY(t,gi), fk = faultOuts.has(k);
       txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', LY.txt);
       if (t === 1) {
@@ -938,10 +935,9 @@ function draw() {
         const outV = gu ? gu.V : 0, outI = gu ? gu.got*gu.perI : 0;
         txt(termX+termW-8, py-9, outV.toFixed(0)+'V/'+outI.toFixed(0)+'A', 8.5, '#333', 'end', LY.txt);
       }
-      const cur = gun ? gun.I : 0;
       HALO = '#fafbfc'; // 终端面板底色，留白压过下层并枪纵线
-      drawHSwitch(termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k), cur);
-      drawHSwitch(termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k), cur);
+      drawHSwitch(termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k));
+      drawHSwitch(termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k));
       HALO = '#fff';
     }
     drawMergeContactor(t);
