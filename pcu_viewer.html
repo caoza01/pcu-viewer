@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>960kW 充电堆（40kW · 10终端）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "Segoe UI", sans-serif; margin: 0; background: #eef1f5; color: #222; }
+  header { background: #1f2d3d; color: #fff; padding: 9px 20px; }
+  header h1 { margin: 0 0 2px; font-size: 16px; }
+  header .meta { font-size: 12px; opacity: .85; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 6px 20px; background: #fff; border-bottom: 1px solid #dde; font-size: 12px; }
+  button { padding: 5px 12px; border: 1px solid #b8c2cc; background: #fff; border-radius: 4px; cursor: pointer; font-size: 12px; }
+  button:hover { background: #eef3ff; }
+  .legend span { margin-right: 14px; white-space: nowrap; }
+  .sw { display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin-right: 4px; border-radius: 2px; }
+  .warn { background: #fff2f0; border: 1px solid #ffccc7; color: #cf1322; padding: 5px 12px; margin: 6px 20px 0; border-radius: 4px; font-size: 12px; }
+  #svgbox { margin: 10px 20px; background: #fff; border: 1px solid #dde; border-radius: 6px; overflow: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>960kW 充电堆（40kW · 10终端）</h1>
+</header>
+<div class="bar">
+  <button onclick="resetAll()">复位初始态</button>
+  <button onclick="clearLog()">清空日志</button>
+  <span style="margin-left:12px;font-weight:bold">调度策略：</span>
+  <select id="dispatch" onchange="setDispatch(this.value)" style="padding:4px 8px;border:1px solid #b8c2cc;border-radius:4px;font-size:12px;cursor:pointer">
+    <option value="fcfs">先到先得</option>
+    <option value="util">最大利用率</option>
+    <option value="equal">均分机制</option>
+  </select>
+</div>
+<div id="warn"></div>
+<div id="svgbox"><svg id="topo"></svg></div>
+<script>
+const NS = 'http://www.w3.org/2000/svg', XHTML = 'http://www.w3.org/1999/xhtml';
+const R = 4, MPR = 6, OPR = 5, MW = 40;
+const VMIN = 200, VMAX = 1000, I_MOD_MAX = 100, I_GUN_MIN = 6, I_GUN_MAX = 300, I_CONT_MAX = 300;
+const DV_SYNC = 10, I_OPEN = 5, I_RAMP = 15; // 闭合压差<10V、断开电流<5A、每帧降流15A
+
+// ===== CAN 通信协议定义（移植到 C 时按此边界对接 can_frame）=====
+// 上行：终端需求申请帧；下行：模块分配 / 接触器控制 / 故障状态帧
+// 帧 data 固定 8 字节，整数均大端：
+//   RX_DEMAND    : [ch, V_hi, V_lo, I_hi, I_lo, run, 0, 0]
+//   TX_MOD_ASSIGN: [mod, ch, V_hi, V_lo, I_hi, I_lo, kW, outs]
+//   TX_SW_CTRL   : [swIdx, cmd(1合/0断), hold, I_hi, I_lo, 0, 0, 0]
+const CAN_ID = { RX_DEMAND:0x100, TX_MOD_ASSIGN:0x200, TX_SW_CTRL:0x201, TX_FAULT:0x202 };
+const CAN_RET = { OK:0, ERR_CH:1, ERR_V:2, ERR_I:3, ERR_INTERLOCK:4, ERR_MODULE:5 };
+const COL = { off:'#b8c2cc', work:'#2e7d32', fault:'#cf1322', sel:'#37474f',
+              offBg:'#f1f3f5', workBg:'#e6f4ea', faultBg:'#fff0ee' };
+// 每个终端一个主色（色相），A 枪取深色、B 枪取同色相浅色，便于仿真时按颜色追踪模块去向
+const TERM_HUE = [210, 30, 275, 155, 345, 48, 250, 185, 8, 310];
+const gunHue  = k => TERM_HUE[outTerm(k)-1];
+const gunCol  = k => `hsl(${gunHue(k)},72%,${outGun(k)==='A'?38:60}%)`;
+const gunTxt  = k => `hsl(${gunHue(k)},80%,${outGun(k)==='A'?28:42}%)`;
+const gunBg   = k => `hsl(${gunHue(k)},72%,94%)`;
+const termCol = t => `hsl(${TERM_HUE[t-1]},72%,38%)`;
+// 接触器按贡献电流最大的枪着色；桥接接触器按独占枪着色
+function edgeGunCol(key) {
+  if (bridgeEdgeOwner[key] !== undefined) return gunCol(bridgeEdgeOwner[key]);
+  const g = edgeGun[key]; if (!g) return COL.work;
+  let best = 0, mx = -1;
+  for (const k in g) if (g[k] > mx) { mx = g[k]; best = +k; }
+  return gunCol(best);
+}
+const isBridgeNode = n => n.slice(-2) === 'n6'; // N(r,6) 桥接模块/桥接母线节点
+const ringContacts = [];
+for (let i = 1; i <= 5; i++) for (let j = i + 1; j <= 6; j++) ringContacts.push([i, j]);
+const bridgeContacts = [[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]];
+const bpName = (a,b) => '' + (a+1) + (b+1) + 'pk';
+
+// 布局坐标（双极：每条母线含正/负两根导轨，间距 2*RAIL）
+const RAIL = 4;
+const GUN_GAP = 2*RAIL; // 终端枪正负极间距，与模块正负极导轨间距一致
+// 物理槽位 -> 逻辑环号：环1、环3、环2、环4（服务 T1~5 的环1/环3 在上，服务 T6~10 的环2/环4 在下，缩短功率线）
+const RING_ORDER = [0, 2, 1, 3];
+const ringTop = r => 20 + RING_ORDER.indexOf(r)*296;
+const busY   = (r,j) => j<=5 ? ringTop(r) + 36 + (j-1)*50 : ringTop(r) + 266; // 环 r 内第 j 条母线中心（j=6 桥接置底，M6 在 M5 下方）
+const kY     = (r,i,j) => [Math.min(busY(r,i),busY(r,j)), Math.max(busY(r,i),busY(r,j))];
+const kX     = (r,i,j) => 106 + ringContacts.findIndex(([a,b])=>a===i&&b===j)*29;
+const BUS_L = 92, BUS_R = 560;
+const termX = 1400, termTop = t => 20 + (t-1)*116, termH = 104, termW = 180;
+const gunPlusY = (t,gi) => termTop(t) + (gi===0 ? 32 : 76);          // A/B 枪正极接触器 y
+const chanX = k => 980 + (k-1)*18;                                   // 20 路输出垂直走线通道
+const PDUX = 600, PDUEND = 950, pkX = idx => 630 + idx*52;          // PDU' 桥接区（与桥接行同高）
+
+const N = (r,j) => 'r' + r + 'n' + j;
+const modNode = m => N(Math.floor((m-1)/6), (m-1)%6 + 1);
+// 专属模块↔输出通道：环内第 j 块(j=1..5) → 输出 k
+// 环1(M1-5)→T1-5 A(1,3,5,7,9)  环2(M7-11)→T6-10 A(11,13,15,17,19)
+// 环3(M13-17)→T1-5 B(2,4,6,8,10) 环4(M19-23)→T6-10 B(12,14,16,18,20)
+const outK = (r,j) => [1,11,2,12][r] + 2*(j-1);
+const OUT_POS = {};
+for (let r=0;r<R;r++) for (let j=1;j<=OPR;j++) OUT_POS[outK(r,j)] = [r,j];
+const outPos = k => OUT_POS[k];
+const outNode = k => N(...OUT_POS[k]);
+const outTerm = k => Math.ceil(k/2);
+const outGun  = k => (k%2===1) ? 'A' : 'B';
+const outName = k => 'T'+outTerm(k)+outGun(k);
+const modRing = m => Math.floor((m-1)/6);
+const modJ    = m => (m-1)%6 + 1;
+
+const EDGES = [];
+for (let r=0;r<R;r++) for (const [i,j] of ringContacts) EDGES.push({key:'K'+r+'_'+i+'_'+j, a:N(r,i), b:N(r,j)});
+for (const [a,b] of bridgeContacts) EDGES.push({key:'P_'+a+'_'+b, a:N(a,6), b:N(b,6)});
+const EDGE_BY_KEY = {};
+for (const e of EDGES) EDGE_BY_KEY[e.key] = e;
+const ADJ = {};
+for (const e of EDGES) {
+  (ADJ[e.a] = ADJ[e.a] || []).push({to:e.b, key:e.key});
+  (ADJ[e.b] = ADJ[e.b] || []).push({to:e.a, key:e.key});
+}
+// 接触器索引表（CAN 帧用整数 swIdx 代替字符串 key，便于 C 侧定长数组）
+const SW_KEYS = [];
+for (let r=0;r<R;r++) for (const [i,j] of ringContacts) SW_KEYS.push('K'+r+'_'+i+'_'+j);
+for (const [a,b] of bridgeContacts) SW_KEYS.push('P_'+a+'_'+b);
+for (let k=1;k<=20;k++) SW_KEYS.push('G'+k+'_p', 'G'+k+'_n');
+for (let t=1;t<=10;t++) SW_KEYS.push('T'+t+'_merge');
+const SW_IDX = {}; SW_KEYS.forEach((k,i)=>SW_IDX[k]=i);
+
+let demand = {};
+// 调度策略：fcfs 先到先得 / util 最大利用率 / equal 均分机制；arrival 记录每把枪启动先后序号
+let dispatchMode = 'fcfs', arrival = {}, arrivalSeq = 0;
+const DISPATCH_NAME = {fcfs:'先到先得', util:'最大利用率', equal:'均分机制'};
+let sw = {}, manualSw = {}, edgeI = {}, edgeGun = {}, bridgeOwner = {}, bridgeEdgeOwner = {};
+let allot = {}, units = [], warnings = [], selectedOut = 1;
+let faultEdges = new Set(), faultOuts = new Set(), faultMods = new Set();
+let eventLog = [], preAllot = {}, preRun = {}, preWarn = [];
+let preEdgeI = {}, preEdgeV = {}, holdEdges = new Set(), preHold = new Set(), rampTimer = null;
+
+// 闭合联锁：若闭合 key 后其连通分量内出现压差 ≥ DV_SYNC 的在运模块，返回最大压差（否则 0）
+function closeConflict(key, swState, allotState) {
+  const e = EDGE_BY_KEY[key];
+  if (!e) return 0;
+  const adj = {};
+  for (const ed of EDGES) if (swState[ed.key] || ed.key === key) {
+    (adj[ed.a] = adj[ed.a] || []).push(ed.b);
+    (adj[ed.b] = adj[ed.b] || []).push(ed.a);
+  }
+  const seen = new Set([e.a]), q = [e.a];
+  while (q.length) for (const nx of (adj[q.shift()] || [])) if (!seen.has(nx)) { seen.add(nx); q.push(nx); }
+  const vs = [];
+  for (const m in allotState) if (seen.has(modNode(Number(m)))) vs.push(allotState[m].V);
+  let mx = 0;
+  for (let i=0;i<vs.length;i++) for (let j=i+1;j<vs.length;j++) mx = Math.max(mx, Math.abs(vs[i]-vs[j]));
+  return mx >= DV_SYNC ? mx : 0;
+}
+
+// 日志默认按天保存到本地目录（File System Access API）：每天一个 充电堆日志_YYYY-MM-DD.txt
+// 浏览器要求用户手势授权，故首次点击页面时自动选一次目录并记住授权，之后全程自动写入，无需导出
+let logDirHandle = null, logInitDone = false, logWriteQueue = Promise.resolve(), pendingLines = [];
+const LOG_IDB = 'pcu_log_dir';
+const dayStr = d => { const p = n => String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); };
+function idbGet() {
+  return new Promise(res => {
+    const r = indexedDB.open(LOG_IDB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('h');
+    r.onsuccess = () => { const g = r.result.transaction('h').objectStore('h').get('dir');
+      g.onsuccess = () => res(g.result || null); g.onerror = () => res(null); };
+    r.onerror = () => res(null);
+  });
+}
+function idbPut(h) {
+  const r = indexedDB.open(LOG_IDB, 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('h');
+  r.onsuccess = () => r.result.transaction('h','readwrite').objectStore('h').put(h, 'dir');
+}
+async function ensureLogDir() {
+  if (logDirHandle) return true;
+  let h = await idbGet();
+  if (h) {
+    const perm = await h.queryPermission({mode:'readwrite'});
+    if (perm === 'granted') logDirHandle = h;
+    else if (perm === 'prompt') { try { if (await h.requestPermission({mode:'readwrite'}) === 'granted') logDirHandle = h; } catch(e){} }
+  }
+  if (!logDirHandle && window.showDirectoryPicker) {
+    try { logDirHandle = await showDirectoryPicker({mode:'readwrite'}); idbPut(logDirHandle); } catch(e){ return false; }
+  }
+  return !!logDirHandle;
+}
+async function initAutoLog() {
+  if (logInitDone) return;
+  logInitDone = true;
+  if (await ensureLogDir()) {
+    const q = pendingLines; pendingLines = [];
+    for (const it of q) appendDayLog(it.day, it.text);
+  }
+}
+document.addEventListener('pointerdown', initAutoLog, {capture:true});
+function appendDayLog(date, text) {
+  if (!logDirHandle || !text) return;
+  logWriteQueue = logWriteQueue.then(async () => {
+    try {
+      const fh = await logDirHandle.getFileHandle('充电堆日志_'+date+'.txt', {create:true});
+      const w = await fh.createWritable({keepExistingData:true});
+      await w.seek((await fh.getFile()).size);
+      await w.write(text);
+      await w.close();
+    } catch (e) { console.warn('写日志文件失败', e); }
+  });
+}
+function logLine(msg, kind) {
+  const d = new Date(), p = n => String(n).padStart(2,'0');
+  const ts = p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  const day = dayStr(d), text = ts+'  '+msg+'\n';
+  eventLog.push({ts, day, msg, kind:kind||'info'});
+  if (eventLog.length > 300) eventLog.shift();
+  if (logDirHandle) appendDayLog(day, text);
+  else pendingLines.push({day, text});
+}
+function clearLog() { eventLog = []; draw(); }
+function setDispatch(mode) {
+  if (!DISPATCH_NAME[mode]) return;
+  const changed = dispatchMode !== mode;
+  dispatchMode = mode;
+  const sel = document.getElementById('dispatch');
+  if (sel) sel.value = mode;
+  if (changed) logLine('切换调度策略：'+DISPATCH_NAME[mode], 'info');
+  IF_ModuleRequest(); draw();
+}
+
+function initDemand() {
+  demand = {};
+  for (let k=1;k<=20;k++) demand[k] = {V:750, I:100, run:false};
+}
+// UI 适配层：把界面事件封装为 CAN 需求/控制帧提交给接口
+function setD(k, field, val) {
+  val = Math.max(0, Number(val) || 0);
+  if (field === 'V') val = Math.min(VMAX, Math.max(VMIN, val));        // 电压 200~1000V
+  else if (val > 0) val = Math.min(I_GUN_MAX, Math.max(I_GUN_MIN, val)); // 电流 6~300A（0=无需求）
+  IF_DemandRequest({ch:k, [field]:val});
+  draw();
+}
+function toggleRun(k) {
+  const req = {ch:k, run:!demand[k].run};
+  if (req.run && demand[k].I === 0) req.I = 100; // 初始无电流需求时给默认电流，启动一次即生效
+  IF_DemandRequest(req);
+  draw();
+}
+function toggleSw(key) { IF_SwitchManual(key); draw(); }
+function selOut(k) { selectedOut = k; draw(); }
+
+function findPath(start, targets, forbidden) {
+  if (targets.includes(start)) return [];
+  const q = [[start, []]], seen = new Set([start]);
+  while (q.length) {
+    const [node, path] = q.shift();
+    for (const e of (ADJ[node] || [])) {
+      if (seen.has(e.to)) continue;
+      if (forbidden.has(e.to)) continue;
+      const np = path.concat([e.key]);
+      if (targets.includes(e.to)) return np;
+      seen.add(e.to);
+      q.push([e.to, np]);
+    }
+  }
+  return null;
+}
+
+function solve() {
+  sw = {}; edgeI = {}; edgeGun = {}; bridgeOwner = {}; bridgeEdgeOwner = {};
+  allot = {}; units = []; warnings = [];
+  faultEdges = new Set(); faultOuts = new Set(); faultMods = new Set(); holdEdges = new Set();
+  const active = [];
+  for (let k=1;k<=20;k++) {
+    const d = demand[k];
+    if (d && d.run && d.I > 0 && d.V > 0) active.push({k, V:d.V, I:d.I, P:d.V*d.I/1000, t:outTerm(k)});
+  }
+  for (const g of active) {
+    if (g.I < I_GUN_MIN || g.I > I_GUN_MAX) { warnings.push(outName(g.k)+' 需求 '+g.I+'A 超出单枪 '+I_GUN_MIN+'~'+I_GUN_MAX+'A 范围'); faultOuts.add(g.k); }
+    if (g.V < VMIN || g.V > VMAX) { warnings.push(outName(g.k)+' 需求 '+g.V+'V 超出 '+VMIN+'~'+VMAX+'V 范围'); faultOuts.add(g.k); }
+  }
+  // 每把枪按自身电压/电流独立成一路，调度只依据电气拓扑与需求，不考虑并充
+  for (const g of active) units.push({V:g.V, I:g.I, P:g.P, outs:[g.k], guns:[g], term:g.t, ch:g.k,
+    arrival:arrival[g.k] || 9999, need:Math.max(1, Math.ceil(g.P/MW - 1e-9)), got:0});
+  for (const u of units) { u.outNodes = u.outs.map(outNode); u.perModuleP = u.P / u.need; }
+  // 策略排序：先到先得按启动先后；最大利用率按单模块功率(贡献密度)降序 → 优先满载大功率枪
+  if (dispatchMode === 'fcfs') units.sort((a,b)=> a.arrival - b.arrival || a.ch - b.ch);
+  else if (dispatchMode === 'util') units.sort((a,b)=> b.perModuleP - a.perModuleP || b.P - a.P || a.ch - b.ch);
+
+  const freeMods = new Set(Array.from({length:24},(_,i)=>i+1));
+  // 已带电母线节点电压：闭合联锁依据。降流待断期间仍带电的节点按上一帧电压计入
+  const nodeV = {}, edgeV = {};
+  for (const key in preEdgeI) if (preEdgeI[key] >= I_OPEN && EDGE_BY_KEY[key] && preEdgeV[key] !== undefined) {
+    const e = EDGE_BY_KEY[key];
+    nodeV[e.a] = preEdgeV[key]; nodeV[e.b] = preEdgeV[key];
+  }
+  const pathNodes = (start, path) => {
+    const nodes = [start]; let cur = start;
+    for (const key of path) {
+      const e = EDGE_BY_KEY[key];
+      cur = (e.a === cur) ? e.b : e.a;
+      nodes.push(cur);
+    }
+    return nodes;
+  };
+  const forbiddenFor = u => {
+    const f = new Set();
+    for (const u2 of units) if (u2 !== u) for (const n of u2.outNodes) f.add(n);
+    // 闭合联锁：已带电母线与本单位电压差 ≥ DV_SYNC(10V) 时禁止闭合接触器接入
+    for (const n in nodeV) if (Math.abs(nodeV[n] - u.V) >= DV_SYNC) f.add(n);
+    // 桥接模块 / 桥接接触器（P）独占：被其他枪占用后，其桥接母线节点不可再进入
+    for (const n in bridgeOwner) if (bridgeOwner[n] !== u.outs[0]) f.add(n);
+    return f;
+  };
+  const freeCountInRing = r => Array.from(freeMods).filter(m=>modRing(m)===r).length;
+  // 借调优先级：本环优先；跨环只集中借一个供出环（先该环桥接模块，再该环其他空闲模块），
+  // 该环不够用才顺延到下一环，尽量少占桥接模块/桥接接触器，给其他枪留出桥接资源
+  const scoreMod = (m,u,ringOrder) => {
+    const mr = modRing(m), mj = modJ(m), [kr, kj] = outPos(u.outs[0]);
+    if (mr===kr && mj===kj) return 0;                                  // 本枪专属模块
+    const tier = ringOrder.indexOf(mr);
+    if (tier === 0) return 10 + (mj===MPR ? 6 : Math.abs(mj-kj));      // 本环其他：普通模块优先，本环桥接随后
+    return 100 + tier*100 + (mj===MPR ? 0 : 10 + Math.abs(mj-kj));     // 借调环：先桥接模块，再环内其他空闲
+  };
+  // 为某把枪分配 1 块模块（按单供出环优先选路），成功返回 true
+  // 供出环顺序每把枪首次分配时锁定，避免逐块重算导致中途换环、占满各环桥接资源
+  const allocOne = u => {
+    if (!u.ringOrder) {
+      const [ukr] = outPos(u.outs[0]), f0 = forbiddenFor(u);
+      u.ringOrder = [ukr].concat([0,1,2,3].filter(r=>r!==ukr).sort((a,b)=>
+        (f0.has(N(b,6))?1:0) - (f0.has(N(a,6))?1:0) ||                // 桥接母线未占用的优先
+        freeCountInRing(b) - freeCountInRing(a) ||                     // 空闲模块多的优先
+        Math.abs(a-ukr) - Math.abs(b-ukr) || a-b));
+    }
+    const cands = Array.from(freeMods).sort((a,b)=> scoreMod(a,u,u.ringOrder)-scoreMod(b,u,u.ringOrder) || a-b);
+    for (const m of cands) {
+      const start = modNode(m), f = forbiddenFor(u);
+      if (f.has(start)) continue;
+      const path = findPath(start, u.outNodes, f);
+      if (path === null) continue;
+      freeMods.delete(m);
+      const perP = u.perModuleP, perI = perP*1000/u.V;
+      allot[m] = {kW:perP, V:u.V, I:perI, outs:u.outs, term:u.term, path, unit:u};
+      for (const e of path) {
+        edgeI[e] = (edgeI[e]||0) + perI; edgeV[e] = u.V;
+        // 记录经过该接触器的各枪电流，取占比最大者作为该接触器显示色
+        (edgeGun[e] = edgeGun[e] || {})[u.outs[0]] = (edgeGun[e][u.outs[0]]||0) + perI;
+        // 桥接接触器 P 独占给该枪
+        if (e[0] === 'P') bridgeEdgeOwner[e] = u.outs[0];
+      }
+      for (const nd of pathNodes(start, path).concat(u.outNodes)) {
+        nodeV[nd] = u.V;
+        // 桥接模块节点 N(r,6) 独占给该枪
+        if (isBridgeNode(nd)) bridgeOwner[nd] = u.outs[0];
+      }
+      u.got++;
+      return true;
+    }
+    return false;
+  };
+  if (dispatchMode === 'equal') {
+    // 均分机制：逐轮轮转，每轮每把未满足的枪各分 1 块，直到无空闲模块或都满足
+    let progress = true;
+    while (progress && freeMods.size) {
+      progress = false;
+      for (const u of units) if (u.got < u.need && allocOne(u)) progress = true;
+    }
+  } else {
+    // 先到先得 / 最大利用率：按 units 顺序，逐枪一次性凑满所需模块
+    for (const u of units) while (u.got < u.need && allocOne(u)) {}
+  }
+  for (const u of units) {
+    if (u.got < u.need) { warnings.push(u.outs.map(outName).join('/')+' 需 '+u.need+' 块模块，仅满足 '+u.got+' 块（空闲模块不足或与在运模块电压差≥'+DV_SYNC+'V 禁止闭合）'); for (const k of u.outs) faultOuts.add(k); }
+    for (const k of u.outs) { sw['G'+k+'_p'] = true; sw['G'+k+'_n'] = true; }
+    u.perI = u.got ? u.P/u.got*1000/u.V : 0;
+  }
+  // 调度路径经过的 K/P 直流接触器必须闭合（闭合已满足与在运模块压差 < DV_SYNC）
+  for (const m in allot) for (const e of allot[m].path) sw[e] = true;
+
+  // 断开联锁：上一帧闭合、电流 ≥ I_OPEN(5A) 的接触器不得直接断开，保持闭合并逐帧降流
+  const nextHold = new Set();
+  const excessEdgeI = {};
+  for (const key in preEdgeI) {
+    if (edgeI[key] === undefined && preEdgeI[key] >= I_OPEN) {
+      const next = Math.max(0, preEdgeI[key] - I_RAMP);
+      if (next >= I_OPEN) {
+        sw[key] = true;
+        excessEdgeI[key] = next;
+        edgeI[key] = next;
+        if (preEdgeV[key] !== undefined) edgeV[key] = preEdgeV[key];
+        holdEdges.add(key);
+        nextHold.add(key);
+        if (!preHold.has(key)) logLine('接触器 '+key+' 电流 '+preEdgeI[key].toFixed(0)+'A ≥'+I_OPEN+'A，禁止断开（降流中）', 'hold');
+      } else {
+        logLine('接触器 '+key+' 电流已降至 <'+I_OPEN+'A，允许断开', 'out');
+      }
+    }
+  }
+  // 仍有待降流的接触器时，延时继续解算直到电流 < 5A 才真正断开
+  const stillHolding = Object.keys(excessEdgeI).length > 0;
+  clearTimeout(rampTimer); rampTimer = null;
+  if (stillHolding) rampTimer = setTimeout(() => { IF_ModuleRequest(); draw(); }, 120);
+  preHold = nextHold;
+
+  // 再叠加手动覆盖（同样受闭合/断开联锁约束）
+  for (const k in manualSw) {
+    if (manualSw[k]) {
+      const dv = closeConflict(k, sw, allot);
+      if (dv) { const msg = '手动闭合 '+k+' 被联锁闭锁（压差 '+dv.toFixed(0)+'V ≥'+DV_SYNC+'V）'; warnings.push(msg); logLine(msg, 'warn'); continue; }
+    } else if ((edgeI[k]||0) >= I_OPEN) {
+      const msg = '手动断开 '+k+' 被联锁闭锁（电流 '+(edgeI[k]||0).toFixed(0)+'A ≥'+I_OPEN+'A）'; warnings.push(msg); logLine(msg, 'warn'); continue;
+    }
+    sw[k] = manualSw[k];
+  }
+  preEdgeI = Object.assign({}, edgeI);
+  preEdgeV = Object.assign({}, edgeV);
+  for (const e in edgeI) if (edgeI[e] > I_CONT_MAX + 1e-6) { warnings.push('接触器 '+e+' 电流 '+edgeI[e].toFixed(0)+'A 超过 300A'); faultEdges.add(e); }
+  for (const m in allot) {
+    const a = allot[m];
+    if (a.outs.some(k=>faultOuts.has(k)) || a.path.some(e=>faultEdges.has(e))) faultMods.add(Number(m));
+  }
+  // 记录相对上一帧的变化（需求、启停、并枪、模块切入/退出/转供、告警）
+  for (let k=1;k<=20;k++) {
+    const run = !!demand[k].run;
+    if (run !== !!preRun[k]) {
+      const d = demand[k];
+      logLine(outName(k)+' '+(run?'启动':'停止')+(run?' 需求 '+d.V+'V/'+d.I+'A':''), run?'start':'stop');
+    }
+    preRun[k] = run;
+  }
+  const curAllot = {};
+  for (const m in allot) {
+    const sig = allot[m].outs.map(outName).join('/')+' '+allot[m].V.toFixed(0)+'V/'+allot[m].I.toFixed(0)+'A';
+    curAllot[m] = sig;
+    if (!(m in preAllot)) logLine('M'+m+' 切入 → '+sig, 'in');
+    else if (preAllot[m] !== sig) logLine('M'+m+' 转供 → '+sig, 'in');
+  }
+  for (const m in preAllot) if (!(m in allot)) logLine('M'+m+' 退出', 'out');
+  preAllot = curAllot;
+  for (const w of warnings) if (!preWarn.includes(w)) logLine(w, 'warn');
+  preWarn = warnings.slice();
+}
+
+// =====================================================================
+// CAN 通信接口层（C 移植边界：中断收帧→解码→需求申请→调度→组装下行帧发送）
+// 所有对需求的修改、模块申请、接触器操作均经此，UI 与算法解耦
+// =====================================================================
+const U16 = v => [(v>>8)&0xff, v&0xff];
+function frameOf(id, data) { return {id, data}; }
+
+// 上行 RX_DEMAND 帧解码：8 字节大端 → 需求申请对象
+function IF_DemandFrameDecode(data) {
+  return {ch:data[0], V:(data[1]<<8)|data[2], I:(data[3]<<8)|data[4], run:!!data[5]};
+}
+
+// 上行需求申请接口：校验 → 写入需求表 → 触发模块申请（调度） → 返回 ACK
+// req = {ch:1..20, V?, I?, run?}（缺省字段沿用当前值）
+// 每次需求变化即对应一帧 RX_DEMAND（0x100）
+function IF_DemandRequest(req) {
+  const ch = Number(req.ch);
+  if (!Number.isInteger(ch) || ch < 1 || ch > 20) return {ret:CAN_RET.ERR_CH, reason:'通道无效'};
+  const cur = demand[ch];
+  const V = req.V === undefined ? cur.V : Number(req.V);
+  const I = req.I === undefined ? cur.I : Number(req.I);
+  const run = req.run === undefined ? cur.run : !!req.run;
+  if (!(V >= VMIN && V <= VMAX)) return {ret:CAN_RET.ERR_V, reason:'电压超范围 '+VMIN+'~'+VMAX+'V'};
+  if (!(I === 0 || (I >= I_GUN_MIN && I <= I_GUN_MAX))) return {ret:CAN_RET.ERR_I, reason:'电流超范围 '+I_GUN_MIN+'~'+I_GUN_MAX+'A'};
+  if (V !== cur.V || I !== cur.I || run !== cur.run) {
+    const diff = [];
+    if (V !== cur.V) diff.push('电压 '+cur.V+'→'+V+'V');
+    if (I !== cur.I) diff.push('电流 '+cur.I+'→'+I+'A');
+    if (run !== cur.run) diff.push(run?'启动':'停止');
+    logLine('下发需求帧 0x'+CAN_ID.RX_DEMAND.toString(16).toUpperCase()+' '+outName(ch)+' '+V+'V/'+I+'A/'+(run?'运行':'停止')+'（'+diff.join('，')+'）', 'demand');
+  }
+  if (run && !cur.run) arrival[ch] = ++arrivalSeq;   // 记录启动先后，供“先到先得”使用
+  demand[ch] = {V, I, run};
+  IF_ModuleRequest();
+  return {ret:CAN_RET.OK, ch, V, I, run};
+}
+
+// 模块申请接口：依据需求表求解模块分配与接触器状态，产出下行 CAN 帧
+function IF_ModuleRequest() {
+  solve();
+  return {ret:CAN_RET.OK, modFrames:IF_GetModAssignFrames(), swFrames:IF_GetSwCtrlFrames(), warnings:warnings.slice()};
+}
+
+// 下行 TX_MOD_ASSIGN 帧：每块在运模块一帧（模块号、目标通道、给定电压/电流/功率、供电路径）
+function IF_GetModAssignFrames() {
+  const frames = [];
+  for (const m in allot) {
+    const a = allot[m], kW = Math.round(a.kW), I = Math.round(a.I);
+    frames.push(Object.assign(frameOf(CAN_ID.TX_MOD_ASSIGN, [Number(m), a.outs[0], ...U16(a.V), ...U16(I), kW, a.outs.length]),
+      {mod:Number(m), ch:a.outs[0], V:a.V, I:a.I, kW:a.kW, outs:a.outs.slice(), path:a.path.slice()}));
+  }
+  return frames;
+}
+
+// 下行 TX_SW_CTRL 帧：全部接触器控制状态（索引、合/断、降流保持、电流）
+function IF_GetSwCtrlFrames() {
+  return SW_KEYS.map((key, idx) => {
+    const I = Math.round(edgeI[key]||0), close = sw[key]?1:0, hold = holdEdges.has(key)?1:0;
+    return frameOf(CAN_ID.TX_SW_CTRL, [idx, close, hold, ...U16(I), 0, 0, 0]);
+  });
+}
+
+// 手动接触器操作接口（对应 CAN 手动控制帧，同样受联锁校验）
+function IF_SwitchManual(key, close) {
+  const closing = close === undefined ? !sw[key] : !!close;
+  if (closing) {
+    const dv = closeConflict(key, sw, allot);
+    if (dv) { const msg = '手动闭合 '+key+' 被联锁闭锁（与在运模块压差 '+dv.toFixed(0)+'V ≥'+DV_SYNC+'V）'; warnings.push(msg); logLine(msg, 'warn'); return CAN_RET.ERR_INTERLOCK; }
+  } else if ((edgeI[key]||0) >= I_OPEN) {
+    const msg = '手动断开 '+key+' 被联锁闭锁（电流 '+(edgeI[key]||0).toFixed(0)+'A ≥'+I_OPEN+'A）'; warnings.push(msg); logLine(msg, 'warn'); return CAN_RET.ERR_INTERLOCK;
+  }
+  sw[key] = closing; manualSw[key] = closing;
+  logLine('手动'+(closing?'闭合':'断开')+' '+key, 'manual');
+  return CAN_RET.OK;
+}
+
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(x, y, s, size, fill, anchor, parent) {
+  const t = el('text', {x, y, 'font-size': size||11, fill: fill||'#222', 'text-anchor': anchor||'start', 'font-family':'Microsoft YaHei, sans-serif'}, parent);
+  t.textContent = s; return t;
+}
+// 接触器统一尺寸（终端正负极与模块正负极一致）
+const SW = { lead:1.5, closed:2.4, open:1.6, r:2.2, gap:7, half:6 };
+// 单极竖直接触器符号（双极接触器由 + / − 两副触点构成）
+// crossYs：与横向母线交叉（不相连）的 y 列表，白色留白描边表示竖向在上（同输出走线画法）
+function drawPole(g, x, y1, y2, col, closed, crossYs) {
+  const top = y1 + SW.gap, bot = top + 2*SW.half;
+  const lo = Math.min(y1, y2), hi = Math.max(y1, y2);
+  if (crossYs) for (const cy of crossYs)
+    if (cy > lo+3 && cy < hi-3)
+      el('line', {x1:x, y1:cy-3, x2:x, y2:cy+3, stroke:'#fff', 'stroke-width':SW.lead+3.2}, g);
+  el('line', {x1:x, y1:y1, x2:x, y2:top, stroke:col, 'stroke-width':SW.lead}, g);
+  if (closed) el('line', {x1:x, y1:top, x2:x, y2:bot, stroke:col, 'stroke-width':SW.closed}, g);
+  else el('line', {x1:x, y1:top, x2:x+5, y2:bot, stroke:col, 'stroke-width':SW.open}, g);
+  el('line', {x1:x, y1:bot, x2:x, y2:y2, stroke:col, 'stroke-width':SW.lead}, g);
+  el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, g);
+}
+// 双极竖向接触器：K12+ 连正极母线对，K12− 连负极母线对
+function drawVSwitch(g, x, y1, y2, key, label, active, cur) {
+  const fault = faultEdges.has(key), closed = !!sw[key], hold = holdEdges.has(key);
+  const workCol = edgeGunCol(key);
+  const col = fault ? COL.fault : (hold ? '#ad6800' : (closed ? workCol : COL.off));
+  // 环间桥接接触器跨越中间环的 B 母线，交叉处留白（与输出走线一致的十字交汇画法）
+  let crossPos = null, crossNeg = null;
+  if (key[0] === 'P') {
+    const p = key.split('_'), a = +p[1], b = +p[2], mid = [];
+    for (let r=0;r<R;r++) if (r!==a && r!==b) mid.push(r);
+    crossPos = mid.map(r => busY(r,6)-RAIL);
+    crossNeg = mid.map(r => busY(r,6)+RAIL);
+  }
+  drawPole(g, x-4, y1-RAIL, y2-RAIL, col, closed, crossPos);
+  drawPole(g, x+4, y1+RAIL, y2+RAIL, col, closed, crossNeg);
+  const lc = fault ? COL.fault : (hold ? '#ad6800' : (closed ? workCol : '#888'));
+  txt(x, y1+12, label+'+', 6, lc, 'middle', g);
+  txt(x, y1+19, label+'−', 6, lc, 'middle', g);
+  if (cur > 0.5) txt(x, y1+28, cur.toFixed(0)+'A', 6, fault ? COL.fault : (hold ? '#ad6800' : workCol), 'middle', g);
+  const hit = el('rect', {x:x-10, y:y1-RAIL, width:22, height:y2-y1+2*RAIL, fill:'transparent', style:'cursor:pointer'}, g);
+  hit.onclick = () => toggleSw(key);
+}
+// 单极横向接触器（端子枪正/负极各一只，与模块正负极同尺寸）
+function drawHSwitch(g, x1, x2, y, key, label, active, cur) {
+  const k = +key.slice(1).split('_')[0];
+  const fault = faultOuts.has(k), closed = !!sw[key];
+  const col = fault ? COL.fault : (closed ? gunCol(k) : COL.off);
+  const cx = (x1 + x2)/2, a = cx - SW.half, b = cx + SW.half;
+  el('line', {x1:x1, y1:y, x2:a, y2:y, stroke:col, 'stroke-width':SW.lead}, g);
+  el('circle', {cx:x1, cy:y, r:SW.r, fill: closed ? col : '#555'}, g);
+  if (closed) el('line', {x1:a, y1:y, x2:b, y2:y, stroke:col, 'stroke-width':SW.closed}, g);
+  else el('line', {x1:a, y1:y, x2:b-2, y2:y-6, stroke:col, 'stroke-width':SW.open}, g);
+  el('line', {x1:b, y1:y, x2:x2, y2:y, stroke:col, 'stroke-width':SW.lead}, g);
+  el('circle', {cx:x2, cy:y, r:SW.r, fill: closed ? col : '#555'}, g);
+  txt(cx, label==='+' ? y-3 : y+9, label, 6.5, fault ? COL.fault : (closed ? gunTxt(k) : '#888'), 'middle', g);
+  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, fault ? COL.fault : gunTxt(k), 'end', g);
+  const hit = el('rect', {x:x1, y:y-4, width:x2-x1, height:8, fill:'transparent', style:'cursor:pointer'}, g);
+  hit.onclick = () => toggleSw(key);
+}
+// 终端 A/B 枪之间的并枪桥接接触器（正/负双极，A+↔B+、A−↔B−，置于终端框内）
+function drawMergeContactor(g, t) {
+  const key = 'T'+t+'_merge', closed = !!sw[key], col = closed ? termCol(t) : COL.off;
+  const yA = gunPlusY(t,0), yB = gunPlusY(t,1);
+  const xP = termX + 36, xN = termX + 50;
+  const yAn = yA + GUN_GAP, yBn = yB + GUN_GAP;
+  // 交叉处留白表示不相连（+ 桥接跨过 A−，− 桥接跨过 B+）
+  el('line', {x1:xP-4, y1:yAn, x2:xP+4, y2:yAn, stroke:'#fafbfc', 'stroke-width':4}, g);
+  el('line', {x1:xN-4, y1:yB, x2:xN+4, y2:yB, stroke:'#fafbfc', 'stroke-width':4}, g);
+  for (const [x, y1, y2] of [[xP, yA, yB], [xN, yAn, yBn]]) {
+    const a = y1 + SW.gap, b = a + 2*SW.half;
+    el('line', {x1:x, y1:y1, x2:x, y2:a, stroke:col, 'stroke-width':SW.lead}, g);
+    el('circle', {cx:x, cy:y1, r:SW.r, fill: closed ? col : '#555'}, g);
+    if (closed) el('line', {x1:x, y1:a, x2:x, y2:b, stroke:col, 'stroke-width':SW.closed}, g);
+    else el('line', {x1:x, y1:a, x2:x+5, y2:b, stroke:col, 'stroke-width':SW.open}, g);
+    el('line', {x1:x, y1:b, x2:x, y2:y2, stroke:col, 'stroke-width':SW.lead}, g);
+    el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, g);
+  }
+  for (const x of [xP, xN]) {
+    const hit = el('rect', {x:x-6, y:yA, width:12, height:yBn-yA, fill:'transparent', style:'cursor:pointer'}, g);
+    hit.onclick = () => toggleSw(key);
+  }
+}
+
+function drawModuleFlow(g, selUnit, allot) {
+  if (!selUnit) return;
+  const col = gunCol(selUnit.outs[0]);
+  const defs = el('defs', {}, g);
+  const marker = el('marker', {id:'arrow', viewBox:'0 0 10 10', refX:'8', refY:'5', markerWidth:'6', markerHeight:'6', orient:'auto'}, defs);
+  el('path', {d:'M0 0 L10 5 L0 10 z', fill:col}, marker);
+  const mods = Object.keys(allot).map(Number).filter(m=>allot[m].unit===selUnit).sort((a,b)=>a-b);
+  for (const m of mods) {
+    const a = allot[m], r = modRing(m), jm = modJ(m);
+    // 正/负导轨各自沿对应接触器极柱走线（x±RAIL），不在极柱中间多出第三条竖线
+    for (const off of [-RAIL, RAIL]) {
+      let pts = [[82, busY(r,jm)+off]], curR = r, curY = busY(r,jm);
+      for (const key of a.path) {
+        if (key[0] === 'P_') break;
+        const p = key.split('_'), kr = +p[0].slice(1), ki = +p[1], kj = +p[2];
+        if (kr !== curR) break;
+        const x = kX(curR, ki, kj) + off, y1 = busY(curR,ki), y2 = busY(curR,kj);
+        const nextY = Math.abs(curY - y1) < 0.1 ? y2 : y1;
+        pts.push([x, curY+off], [x, nextY+off]);
+        curY = nextY;
+      }
+      pts.push([BUS_R, curY+off]);
+      const d = pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
+      el('path', {d, fill:'none', stroke:col, 'stroke-width':1.8, 'stroke-opacity':0.9, 'marker-end':'url(#arrow)'}, g);
+    }
+  }
+}
+// 桥接模块功率路径输出置于最上层：白底留白表示交叉不相连，端点圆点表示连接
+function drawBridgePowerPath(g, selUnit, selEdges, selNodes) {
+  if (!selUnit) return;
+  const col = gunCol(selUnit.outs[0]);
+  for (let r=0;r<R;r++) {
+    if (!selNodes.has(N(r,6))) continue;
+    const y = busY(r,6);
+    for (const off of [-RAIL, RAIL]) {
+      const d = `M${BUS_R} ${y+off} L${PDUEND} ${y+off}`;
+      el('path', {d, fill:'none', stroke:'#fff', 'stroke-width':5.2}, g);
+      el('path', {d, fill:'none', stroke:col, 'stroke-width':2, 'stroke-opacity':0.95, 'marker-end':'url(#arrow)'}, g);
+    }
+  }
+  for (let i=0;i<bridgeContacts.length;i++) {
+    const [a,b] = bridgeContacts[i], key = 'P_'+a+'_'+b;
+    if (!selEdges.has(key) || !sw[key]) continue;
+    const x = pkX(i), mid = [];
+    for (let r=0;r<R;r++) if (r!==a && r!==b) mid.push(r);
+    drawPole(g, x-4, busY(a,6)-RAIL, busY(b,6)-RAIL, col, true, mid.map(r=>busY(r,6)-RAIL));
+    drawPole(g, x+4, busY(a,6)+RAIL, busY(b,6)+RAIL, col, true, mid.map(r=>busY(r,6)+RAIL));
+  }
+}
+function drawOutputWires(g, selUnit, units) {
+  const wires = [];
+  for (let k=1;k<=20;k++) {
+    const [r,j] = outPos(k);
+    const t = Math.ceil(k/2), gi = (k%2===1) ? 0 : 1;
+    const sy = busY(r,j), ty = gunPlusY(t,gi), cx = chanX(k);
+    const active = units.some(u=>u.outs.includes(k));
+    const hi = selUnit && selUnit.outs.includes(k);
+    const col = faultOuts.has(k) ? COL.fault : (active ? gunCol(k) : COL.off);
+    const w = hi ? 2.6 : (active ? 2 : 1.3);
+    const op = hi ? 0.95 : (active ? 0.85 : 0.7);
+    // 下行走线时负极先转折、正极后转折，上行相反，保证正负极永不相交
+    const down = ty > sy;
+    const xPos = down ? cx+7 : cx, xNeg = down ? cx : cx+7;
+    const dPos = `M${BUS_R} ${sy-RAIL} L${xPos} ${sy-RAIL} L${xPos} ${ty} L${termX+8} ${ty}`;
+    const dNeg = `M${BUS_R} ${sy+RAIL} L${xNeg} ${sy+RAIL} L${xNeg} ${ty+GUN_GAP} L${termX+8} ${ty+GUN_GAP}`;
+    const layer = faultOuts.has(k) ? 3 : (hi ? 2 : (active ? 1 : 0));
+    wires.push({dPos, dNeg, col, w, op, layer});
+  }
+  // 按优先级分层绘制：非工作→工作→选中/故障在上，保证工作/选中的功率线连续不被截断
+  wires.sort((a,b)=>a.layer-b.layer);
+  for (const o of wires) {
+    // 白色底描边：交叉处自动留白断口，表示交叉不相连（GB/T 4728 / IEC 60617 交叉无连接画法）
+    for (const d of [o.dPos, o.dNeg])
+      el('path', {d, fill:'none', stroke:'#fff', 'stroke-width':o.w+3.2}, g);
+    for (const d of [o.dPos, o.dNeg])
+      el('path', {d, fill:'none', stroke:o.col, 'stroke-width':o.w, 'stroke-opacity':o.op}, g);
+  }
+}
+
+// 需求输入控件只创建一次，重绘时复用节点，避免重建 DOM 吞掉点击
+// 每把枪单独一行 foreignObject，垂直中心对齐该枪正负极中点（功率路径）
+const INP_X = termX + termW + 6, INP_W = 240, INP_ROW_H = 34;
+let inputUI = {}, inputsGroup = null;
+function buildInputUI() {
+  inputsGroup = el('g', {}, null);
+  for (let t=1;t<=10;t++) {
+    for (const [gi, k] of [[0, 2*t-1], [1, 2*t]]) {
+      const cy = gunPlusY(t, gi) + GUN_GAP/2;
+      const fo = el('foreignObject', {x:INP_X, y:cy - INP_ROW_H/2, width:INP_W, height:INP_ROW_H}, inputsGroup);
+      const row = document.createElementNS(XHTML, 'div');
+      row.setAttribute('style', 'display:flex;align-items:center;gap:6px;height:100%;padding:0 6px;box-sizing:border-box;font-family:Microsoft YaHei,sans-serif;font-size:13px');
+      const lbl = document.createElementNS(XHTML, 'span');
+      lbl.textContent = outGun(k) + ' ';
+      lbl.setAttribute('style', 'width:16px;flex:none;color:#444;font-weight:bold');
+      const mk = (field, min, max, step, title) => {
+        const inp = document.createElementNS(XHTML, 'input');
+        inp.type = 'number'; inp.min = min; inp.max = max; inp.step = step; inp.title = title;
+        inp.setAttribute('style', 'width:66px;flex:none;box-sizing:border-box;font-size:13px;padding:3px 5px;border:1px solid #c8d2dc;border-radius:4px');
+        inp.onchange = e => setD(k, field, e.target.value);
+        return inp;
+      };
+      const V = mk('V',VMIN,VMAX,50,'电压 '+VMIN+'~'+VMAX+'V');
+      const I = mk('I',I_GUN_MIN,I_GUN_MAX,10,'电流 '+I_GUN_MIN+'~'+I_GUN_MAX+'A');
+      const btn = document.createElementNS(XHTML, 'button');
+      btn.onclick = () => toggleRun(k);
+      row.append(lbl, V, I, btn);
+      fo.appendChild(row);
+      inputUI[k] = {V, I, btn};
+    }
+  }
+}
+function syncInputUI() {
+  for (let k=1;k<=20;k++) {
+    const d = demand[k], ui = inputUI[k];
+    if (document.activeElement !== ui.V) ui.V.value = d.V;
+    if (document.activeElement !== ui.I) ui.I.value = d.I;
+    const run = d.run;
+    ui.btn.textContent = run ? '停止' : '启动';
+    ui.btn.setAttribute('style', 'min-width:52px;flex:none;padding:4px 10px;font-size:12px;border-radius:4px;cursor:pointer;font-family:Microsoft YaHei,sans-serif;' +
+      (run ? 'border:1px solid '+COL.fault+';background:'+COL.faultBg+';color:'+COL.fault
+           : 'border:1px solid '+COL.work+';background:'+COL.workBg+';color:#1b5e20'));
+  }
+}
+
+function drawLog(svg) {
+  const x = 1840, y = 20, w = 560, h = 1148;
+  const g = el('g', {}, svg);
+  el('rect', {x, y, width:w, height:h, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, g);
+  txt(x+12, y+20, '日志', 11, '#1f2d3d', 'start', g);
+  const fo = el('foreignObject', {x:x+8, y:y+28, width:w-16, height:h-36}, g);
+  const box = document.createElementNS(XHTML, 'div');
+  box.setAttribute('style', 'font-family:Microsoft YaHei,sans-serif;font-size:10px;line-height:1.5;height:100%;overflow:auto;padding:2px 4px');
+  const cols = {start:'#1b5e20', stop:'#888', in:'#1b5e20', out:'#888', merge:'#1565c0',
+                demand:'#ad6800', manual:'#6a1b9a', reset:'#1565c0', hold:'#ad6800', warn:COL.fault, info:'#444'};
+  for (const e of eventLog) {
+    const row = document.createElementNS(XHTML, 'div');
+    row.textContent = e.ts+'  '+e.msg;
+    row.setAttribute('style', 'color:'+(cols[e.kind]||'#444')+';border-bottom:1px solid #eef1f5;padding:2px 0;word-break:break-all');
+    box.appendChild(row);
+  }
+  fo.appendChild(box);
+  box.scrollTop = box.scrollHeight;
+}
+
+function draw() {
+  const svg = document.getElementById('topo');
+  // 只清理拓扑绘制层，保留需求输入控件节点：避免输入框 change 触发重绘时摘除按钮，导致首次点击丢失
+  if (!inputsGroup) buildInputUI();
+  for (const c of Array.from(svg.childNodes)) if (c !== inputsGroup) svg.removeChild(c);
+  svg.setAttribute('viewBox', '0 0 2420 1210');
+  svg.setAttribute('width', '100%');
+  const selUnit = units.find(u => u.outs.includes(selectedOut));
+  const selEdges = new Set();
+  if (selUnit) for (const m in allot) if (allot[m].unit === selUnit) for (const e of allot[m].path) selEdges.add(e);
+  const selNodes = new Set();
+  if (selUnit) { for (const n of selUnit.outNodes) selNodes.add(n); for (const m in allot) if (allot[m].unit === selUnit) selNodes.add(modNode(Number(m))); }
+
+  // ---- PDU' 环间桥接（与每环桥接行同高，实线）----
+  const pg = el('g', {}, svg);
+  for (let r=0;r<R;r++) {
+    const y = busY(r,6), hot = selNodes.has(N(r,6)), owner = bridgeOwner[N(r,6)];
+    const bc = owner !== undefined ? gunCol(owner) : (hot ? COL.sel : COL.off);
+    for (const off of [-RAIL, RAIL])
+      el('line', {x1:BUS_R, y1:y+off, x2:PDUEND, y2:y+off, stroke:bc, 'stroke-width':hot?2:1.2}, pg);
+    txt(PDUX+2, y-8, 'B'+(r+1), 8, owner !== undefined ? gunTxt(owner) : (hot?COL.sel:'#888'), 'start', pg);
+  }
+  let pi = 0;
+  for (const [a,b] of bridgeContacts) {
+    const key = 'P_'+a+'_'+b, x = pkX(pi++);
+    drawVSwitch(pg, x, busY(a,6), busY(b,6), key, bpName(a,b), selEdges.has(key), edgeI[key]||0);
+  }
+
+  // ---- 4 个环（纵向堆叠，模块在左，每条母线含正/负双导轨）----
+  for (let r=0;r<R;r++) {
+    const g = el('g', {}, svg), top = ringTop(r);
+    el('rect', {x:10, y:top-12, width:558, height:292, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, g);
+    txt(20, top+2, '环'+(r+1)+' (M'+(r*6+1)+'~M'+(r*6+6)+')', 10, '#1f2d3d', 'start', g);
+    for (let j=1;j<=MPR;j++) {
+      const y = busY(r,j), node = N(r,j), hot = selNodes.has(node), mod = r*6+j;
+      const mFault = faultMods.has(mod), a = allot[mod], work = !!a;
+      const modGun = a ? a.outs[0] : null;
+      const busCol = mFault ? COL.fault : (work ? gunCol(modGun) : COL.off);
+      for (const off of [-RAIL, RAIL]) {
+        el('line', {x1:BUS_L, y1:y+off, x2:BUS_R, y2:y+off, stroke:busCol, 'stroke-width':hot?2:1.2}, g);
+        el('circle', {cx:BUS_L, cy:y+off, r:2.1, fill:busCol}, g);
+        el('line', {x1:82, y1:y+off, x2:BUS_L, y2:y+off, stroke:busCol, 'stroke-width':1.3}, g);
+      }
+      txt(86, y-RAIL-2, '+', 6.5, '#c62828', 'middle', g);
+      txt(86, y+RAIL+6, '−', 6.5, '#1565c0', 'middle', g);
+      const box = el('rect', {x:16, y:y-14, width:66, height:28, rx:3,
+        fill:mFault?COL.faultBg:(work?gunBg(modGun):COL.offBg),
+        stroke:mFault?COL.fault:(work?gunCol(modGun):COL.off), 'stroke-width':work?1.6:1.2}, g);
+      txt(49, y-5, 'M'+mod, 9.5, mFault?COL.fault:'#1f2d3d', 'middle', g);
+      if (a) txt(49, y+4, a.kW.toFixed(0)+'kW/'+a.I.toFixed(0)+'A', 6.6, mFault?COL.fault:gunTxt(modGun), 'middle', g);
+      else txt(49, y+4, '40kW', 6.8, '#888', 'middle', g);
+      const ownK = j<=OPR ? outK(r,j) : null;
+      // 第三行标出当前实际服务的终端/枪（借调时与“专→”不同），空闲时显示专属通道
+      const serve = a ? ('→'+a.outs.map(outName).join('/')) : (ownK ? ('专→'+outName(ownK)) : '桥接');
+      txt(49, y+11, serve, a?6.4:6.2, a?(mFault?COL.fault:gunTxt(modGun)):(ownK?'#1565c0':'#ad6800'), 'middle', g);
+      if (a) {
+        const tip = el('title', {}, box);
+        tip.textContent = 'M'+mod+' 服务 '+a.outs.map(outName).join('/')+' '+a.V.toFixed(0)+'V/'+a.I.toFixed(0)+'A '+a.kW.toFixed(0)+'kW'+(a.path.length?('，经 '+a.path.join(',')):'');
+      }
+      if (j<=OPR) {
+        const k = ownK, u = units.find(u=>u.outs.includes(k));
+        if (u) {
+          const gun = u.guns.find(g=>g.k===k);
+          txt(BUS_R-4, y-8, outName(k)+' '+u.V.toFixed(0)+'V/'+gun.I.toFixed(0)+'A', 7.2, faultOuts.has(k)?COL.fault:gunTxt(k), 'end', g);
+        } else txt(BUS_R-4, y-8, outName(k), 7.2, '#888', 'end', g);
+      } else txt(BUS_R-4, y-8, '桥接B'+(r+1), 7.2, '#ad6800', 'end', g);
+    }
+    for (const [i,j] of ringContacts) {
+      const key = 'K'+r+'_'+i+'_'+j, [lo,hi] = kY(r,i,j);
+      drawVSwitch(g, kX(r,i,j), lo, hi, key, 'K'+i+j, selEdges.has(key), edgeI[key]||0);
+    }
+  }
+
+  // ---- 输出母线 -> 终端枪 的功率连接线 ----
+  drawOutputWires(svg, selUnit, units);
+
+  // ---- 10 个双枪终端（纵向堆叠，右侧需求输入）----
+  for (let t=1;t<=10;t++) {
+    const g = el('g', {}, svg), top = termTop(t);
+    el('rect', {x:termX, y:top, width:termW, height:termH, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, g);
+    el('rect', {x:termX, y:top, width:termW, height:14, rx:6, fill:'#e8edf2'}, g);
+    txt(termX+termW/2, top+10, '双枪终端 T'+t, 9, '#1f2d3d', 'middle', g);
+    const u = units.find(u=>u.term===t);
+    for (const [gi, k] of [[0,2*t-1],[1,2*t]]) {
+      const gun = u ? u.guns.find(g=>g.k===k) : null;
+      const py = gunPlusY(t,gi), fk = faultOuts.has(k);
+      txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', g);
+      const cur = gun ? gun.I : 0;
+      drawHSwitch(g, termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k), cur);
+      drawHSwitch(g, termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k), cur);
+    }
+    drawMergeContactor(g, t);
+  }
+  // 输入控件只挂载一次，仅同步值/按钮状态
+  if (inputsGroup.parentNode !== svg) svg.appendChild(inputsGroup);
+  syncInputUI();
+
+  // ---- 模块功率流线 / 桥接功率路径输出（叠加在最上层）----
+  drawModuleFlow(svg, selUnit, allot);
+  drawBridgePowerPath(svg, selUnit, selEdges, selNodes);
+
+  // ---- 最右侧调度日志 ----
+  drawLog(svg);
+
+  document.getElementById('warn').innerHTML = warnings.length ? '<div class="warn">'+warnings.join(' ｜ ')+'</div>' : '';
+}
+function resetAll() { clearTimeout(rampTimer); rampTimer = null; preEdgeI = {}; preEdgeV = {}; preHold = new Set();
+  logLine('复位初始态', 'reset'); manualSw = {}; arrival = {}; arrivalSeq = 0; initDemand(); selectedOut = 1; IF_ModuleRequest(); draw(); }
+initDemand();
+setDispatch('fcfs');
+</script>
+</body>
+</html>

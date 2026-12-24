@@ -1,0 +1,18 @@
+# 浏览器验证临时 profile（无头 Edge --user-data-dir）
+_ep*/
+_edgeprof*/
+
+# 临时验证产物：截图、脚本、探针页面
+_*.png
+_*.py
+_*.js
+_*.html
+
+# 系统 / 编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 日志
+*.log
