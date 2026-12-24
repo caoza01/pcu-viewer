@@ -522,87 +522,91 @@ function txt(x, y, s, size, fill, anchor, parent) {
 }
 // 接触器统一尺寸（终端正负极与模块正负极一致）
 const SW = { lead:1.5, closed:2.4, open:1.6, r:2.2, gap:7, half:6 };
-// 单极竖直接触器符号（双极接触器由 + / − 两副触点构成）
-// crossYs：与横向母线交叉（不相连）的 y 列表，白色留白描边表示竖向在上（同输出走线画法）
-function drawPole(g, x, y1, y2, col, closed, crossYs) {
-  const top = y1 + SW.gap, bot = top + 2*SW.half;
-  const lo = Math.min(y1, y2), hi = Math.max(y1, y2);
-  if (crossYs) for (const cy of crossYs)
-    if (cy > lo+3 && cy < hi-3)
-      el('line', {x1:x, y1:cy-3, x2:x, y2:cy+3, stroke:'#fff', 'stroke-width':SW.lead+3.2}, g);
-  el('line', {x1:x, y1:y1, x2:x, y2:top, stroke:col, 'stroke-width':SW.lead}, g);
-  if (closed) el('line', {x1:x, y1:top, x2:x, y2:bot, stroke:col, 'stroke-width':SW.closed}, g);
-  else el('line', {x1:x, y1:top, x2:x+5, y2:bot, stroke:col, 'stroke-width':SW.open}, g);
-  el('line', {x1:x, y1:bot, x2:x, y2:y2, stroke:col, 'stroke-width':SW.lead}, g);
-  el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, g);
+// 功率走线分层（统一“交叉处横线在上、纵线在下”）：
+//   bg 背景框 → v 所有纵线(下层) → h 所有横线(上层，白底留白压过纵线) → dot 连接端点 → txt 文字/热区
+let LY = null, HALO = '#fff'; // HALO：留白底色，与所在面板底色一致（环/终端面板内为 #fafbfc）
+// 横向/斜向功率线（上层）：先画底色留白描边，再画彩色线；交叉处自动给下层纵线留断口，表示交叉不相连
+// （GB/T 4728 / IEC 60617 交叉无连接画法，统一横线在上、纵线在下）
+function hSeg(x1, y1, x2, y2, col, w, op, marker) {
+  el('line', {x1, y1, x2, y2, stroke:HALO, 'stroke-width':w+3.2}, LY.h);
+  const a = {x1, y1, x2, y2, stroke:col, 'stroke-width':w};
+  if (op !== undefined) a['stroke-opacity'] = op;
+  if (marker) a['marker-end'] = marker;
+  el('line', a, LY.h);
 }
-// 双极竖向接触器：K12+ 连正极母线对，K12− 连负极母线对
-function drawVSwitch(g, x, y1, y2, key, label, active, cur) {
+const hLine = (x1, x2, y, col, w, op, marker) => hSeg(x1, y, x2, y, col, w, op, marker);
+// 纵向功率线（下层）：交叉处由上层横线的白底留白自动断开
+function vLine(x, y1, y2, col, w, op) {
+  const a = {x1:x, y1, x2:x, y2, stroke:col, 'stroke-width':w};
+  if (op !== undefined) a['stroke-opacity'] = op;
+  el('line', a, LY.v);
+}
+// 单极竖直接触器符号（双极接触器由 + / − 两副触点构成；纵线走下层，端点圆点走 dot 层）
+function drawPole(x, y1, y2, col, closed) {
+  const top = y1 + SW.gap, bot = top + 2*SW.half;
+  vLine(x, y1, top, col, SW.lead);
+  if (closed) vLine(x, top, bot, col, SW.closed);
+  else el('line', {x1:x, y1:top, x2:x+5, y2:bot, stroke:col, 'stroke-width':SW.open}, LY.v);
+  vLine(x, bot, y2, col, SW.lead);
+  el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, LY.dot);
+}
+// 双极竖向接触器：K12+ 连正极母线对，K12− 连负极母线对（纵线走下层，交叉处由上层横线留白）
+function drawVSwitch(x, y1, y2, key, label, active, cur) {
   const fault = faultEdges.has(key), closed = !!sw[key], hold = holdEdges.has(key);
   const workCol = edgeGunCol(key);
   const col = fault ? COL.fault : (hold ? '#ad6800' : (closed ? workCol : COL.off));
-  // 环间桥接接触器跨越中间环的 B 母线，交叉处留白（与输出走线一致的十字交汇画法）
-  let crossPos = null, crossNeg = null;
-  if (key[0] === 'P') {
-    const p = key.split('_'), a = +p[1], b = +p[2], mid = [];
-    for (let r=0;r<R;r++) if (r!==a && r!==b) mid.push(r);
-    crossPos = mid.map(r => busY(r,6)-RAIL);
-    crossNeg = mid.map(r => busY(r,6)+RAIL);
-  }
-  drawPole(g, x-4, y1-RAIL, y2-RAIL, col, closed, crossPos);
-  drawPole(g, x+4, y1+RAIL, y2+RAIL, col, closed, crossNeg);
+  drawPole(x-4, y1-RAIL, y2-RAIL, col, closed);
+  drawPole(x+4, y1+RAIL, y2+RAIL, col, closed);
   const lc = fault ? COL.fault : (hold ? '#ad6800' : (closed ? workCol : '#888'));
-  txt(x, y1+12, label+'+', 6, lc, 'middle', g);
-  txt(x, y1+19, label+'−', 6, lc, 'middle', g);
-  if (cur > 0.5) txt(x, y1+28, cur.toFixed(0)+'A', 6, fault ? COL.fault : (hold ? '#ad6800' : workCol), 'middle', g);
-  const hit = el('rect', {x:x-10, y:y1-RAIL, width:22, height:y2-y1+2*RAIL, fill:'transparent', style:'cursor:pointer'}, g);
+  txt(x, y1+12, label+'+', 6, lc, 'middle', LY.txt);
+  txt(x, y1+19, label+'−', 6, lc, 'middle', LY.txt);
+  if (cur > 0.5) txt(x, y1+28, cur.toFixed(0)+'A', 6, fault ? COL.fault : (hold ? '#ad6800' : workCol), 'middle', LY.txt);
+  const hit = el('rect', {x:x-10, y:y1-RAIL, width:22, height:y2-y1+2*RAIL, fill:'transparent', style:'cursor:pointer'}, LY.txt);
   hit.onclick = () => toggleSw(key);
 }
-// 单极横向接触器（端子枪正/负极各一只，与模块正负极同尺寸）
-function drawHSwitch(g, x1, x2, y, key, label, active, cur) {
+// 单极横向接触器（端子枪正/负极各一只，与模块正负极同尺寸；横线走上层）
+function drawHSwitch(x1, x2, y, key, label, active, cur) {
   const k = +key.slice(1).split('_')[0];
   const fault = faultOuts.has(k), closed = !!sw[key];
   const col = fault ? COL.fault : (closed ? gunCol(k) : COL.off);
   const cx = (x1 + x2)/2, a = cx - SW.half, b = cx + SW.half;
-  el('line', {x1:x1, y1:y, x2:a, y2:y, stroke:col, 'stroke-width':SW.lead}, g);
-  el('circle', {cx:x1, cy:y, r:SW.r, fill: closed ? col : '#555'}, g);
-  if (closed) el('line', {x1:a, y1:y, x2:b, y2:y, stroke:col, 'stroke-width':SW.closed}, g);
-  else el('line', {x1:a, y1:y, x2:b-2, y2:y-6, stroke:col, 'stroke-width':SW.open}, g);
-  el('line', {x1:b, y1:y, x2:x2, y2:y, stroke:col, 'stroke-width':SW.lead}, g);
-  el('circle', {cx:x2, cy:y, r:SW.r, fill: closed ? col : '#555'}, g);
-  txt(cx, label==='+' ? y-3 : y+9, label, 6.5, fault ? COL.fault : (closed ? gunTxt(k) : '#888'), 'middle', g);
-  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, fault ? COL.fault : gunTxt(k), 'end', g);
-  const hit = el('rect', {x:x1, y:y-4, width:x2-x1, height:8, fill:'transparent', style:'cursor:pointer'}, g);
+  hLine(x1, a, y, col, SW.lead);
+  if (closed) hLine(a, b, y, col, SW.closed);
+  else hSeg(a, y, b-2, y-6, col, SW.open);
+  hLine(b, x2, y, col, SW.lead);
+  el('circle', {cx:x1, cy:y, r:SW.r, fill: closed ? col : '#555'}, LY.dot);
+  el('circle', {cx:x2, cy:y, r:SW.r, fill: closed ? col : '#555'}, LY.dot);
+  txt(cx, label==='+' ? y-3 : y+9, label, 6.5, fault ? COL.fault : (closed ? gunTxt(k) : '#888'), 'middle', LY.txt);
+  if (cur > 0.5) txt(x2-1, y-3, cur.toFixed(0)+'A', 6.5, fault ? COL.fault : gunTxt(k), 'end', LY.txt);
+  const hit = el('rect', {x:x1, y:y-4, width:x2-x1, height:8, fill:'transparent', style:'cursor:pointer'}, LY.txt);
   hit.onclick = () => toggleSw(key);
 }
 // 终端 A/B 枪之间的并枪桥接接触器（正/负双极，A+↔B+、A−↔B−，置于终端框内）
-function drawMergeContactor(g, t) {
+// 并枪纵线走下层，与端子枪横线交叉处由上层横线留白（横线在上）
+function drawMergeContactor(t) {
   const key = 'T'+t+'_merge', closed = !!sw[key], col = closed ? termCol(t) : COL.off;
   const yA = gunPlusY(t,0), yB = gunPlusY(t,1);
   const xP = termX + 36, xN = termX + 50;
   const yAn = yA + GUN_GAP, yBn = yB + GUN_GAP;
-  // 交叉处留白表示不相连（+ 桥接跨过 A−，− 桥接跨过 B+）
-  el('line', {x1:xP-4, y1:yAn, x2:xP+4, y2:yAn, stroke:'#fafbfc', 'stroke-width':4}, g);
-  el('line', {x1:xN-4, y1:yB, x2:xN+4, y2:yB, stroke:'#fafbfc', 'stroke-width':4}, g);
   for (const [x, y1, y2] of [[xP, yA, yB], [xN, yAn, yBn]]) {
     const a = y1 + SW.gap, b = a + 2*SW.half;
-    el('line', {x1:x, y1:y1, x2:x, y2:a, stroke:col, 'stroke-width':SW.lead}, g);
-    el('circle', {cx:x, cy:y1, r:SW.r, fill: closed ? col : '#555'}, g);
-    if (closed) el('line', {x1:x, y1:a, x2:x, y2:b, stroke:col, 'stroke-width':SW.closed}, g);
-    else el('line', {x1:x, y1:a, x2:x+5, y2:b, stroke:col, 'stroke-width':SW.open}, g);
-    el('line', {x1:x, y1:b, x2:x, y2:y2, stroke:col, 'stroke-width':SW.lead}, g);
-    el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, g);
+    vLine(x, y1, a, col, SW.lead);
+    el('circle', {cx:x, cy:y1, r:SW.r, fill: closed ? col : '#555'}, LY.dot);
+    if (closed) vLine(x, a, b, col, SW.closed);
+    else el('line', {x1:x, y1:a, x2:x+5, y2:b, stroke:col, 'stroke-width':SW.open}, LY.v);
+    vLine(x, b, y2, col, SW.lead);
+    el('circle', {cx:x, cy:y2, r:SW.r, fill: closed ? col : '#555'}, LY.dot);
   }
   for (const x of [xP, xN]) {
-    const hit = el('rect', {x:x-6, y:yA, width:12, height:yBn-yA, fill:'transparent', style:'cursor:pointer'}, g);
+    const hit = el('rect', {x:x-6, y:yA, width:12, height:yBn-yA, fill:'transparent', style:'cursor:pointer'}, LY.txt);
     hit.onclick = () => toggleSw(key);
   }
 }
 
-function drawModuleFlow(g, selUnit, allot) {
+function drawModuleFlow(selUnit, allot) {
   if (!selUnit) return;
   const col = gunCol(selUnit.outs[0]);
-  const defs = el('defs', {}, g);
+  const defs = el('defs', {}, LY.h);
   const marker = el('marker', {id:'arrow', viewBox:'0 0 10 10', refX:'8', refY:'5', markerWidth:'6', markerHeight:'6', orient:'auto'}, defs);
   el('path', {d:'M0 0 L10 5 L0 10 z', fill:col}, marker);
   const mods = Object.keys(allot).map(Number).filter(m=>allot[m].unit===selUnit).sort((a,b)=>a-b);
@@ -621,34 +625,34 @@ function drawModuleFlow(g, selUnit, allot) {
         curY = nextY;
       }
       pts.push([BUS_R, curY+off]);
-      const d = pts.map((p,i)=>(i?'L':'M')+p[0].toFixed(1)+' '+p[1].toFixed(1)).join(' ');
-      el('path', {d, fill:'none', stroke:col, 'stroke-width':1.8, 'stroke-opacity':0.9, 'marker-end':'url(#arrow)'}, g);
+      // 按方向拆分：横线走 h（上层，底色留白）、纵线走 v（下层）
+      for (let i=1;i<pts.length;i++) {
+        const [x1,y1] = pts[i-1], [x2,y2] = pts[i], last = i === pts.length-1;
+        if (Math.abs(y1-y2) < 0.01) { HALO = '#fafbfc'; hLine(x1, x2, y1, col, 1.8, 0.9, last?'url(#arrow)':null); HALO = '#fff'; }
+        else vLine(x1, y1, y2, col, 1.8, 0.9);
+      }
     }
   }
 }
-// 桥接模块功率路径输出置于最上层：白底留白表示交叉不相连，端点圆点表示连接
-function drawBridgePowerPath(g, selUnit, selEdges, selNodes) {
+// 桥接模块功率路径：输出横线走上层（白底留白压过纵线），桥接纵线走下层
+function drawBridgePowerPath(selUnit, selEdges, selNodes) {
   if (!selUnit) return;
   const col = gunCol(selUnit.outs[0]);
   for (let r=0;r<R;r++) {
     if (!selNodes.has(N(r,6))) continue;
     const y = busY(r,6);
-    for (const off of [-RAIL, RAIL]) {
-      const d = `M${BUS_R} ${y+off} L${PDUEND} ${y+off}`;
-      el('path', {d, fill:'none', stroke:'#fff', 'stroke-width':5.2}, g);
-      el('path', {d, fill:'none', stroke:col, 'stroke-width':2, 'stroke-opacity':0.95, 'marker-end':'url(#arrow)'}, g);
-    }
+    for (const off of [-RAIL, RAIL])
+      hLine(BUS_R, PDUEND, y+off, col, 2, 0.95, 'url(#arrow)');
   }
   for (let i=0;i<bridgeContacts.length;i++) {
     const [a,b] = bridgeContacts[i], key = 'P_'+a+'_'+b;
     if (!selEdges.has(key) || !sw[key]) continue;
-    const x = pkX(i), mid = [];
-    for (let r=0;r<R;r++) if (r!==a && r!==b) mid.push(r);
-    drawPole(g, x-4, busY(a,6)-RAIL, busY(b,6)-RAIL, col, true, mid.map(r=>busY(r,6)-RAIL));
-    drawPole(g, x+4, busY(a,6)+RAIL, busY(b,6)+RAIL, col, true, mid.map(r=>busY(r,6)+RAIL));
+    const x = pkX(i);
+    drawPole(x-4, busY(a,6)-RAIL, busY(b,6)-RAIL, col, true);
+    drawPole(x+4, busY(a,6)+RAIL, busY(b,6)+RAIL, col, true);
   }
 }
-function drawOutputWires(g, selUnit, units) {
+function drawOutputWires(selUnit, units) {
   const wires = [];
   for (let k=1;k<=20;k++) {
     const [r,j] = outPos(k);
@@ -662,19 +666,21 @@ function drawOutputWires(g, selUnit, units) {
     // 下行走线时负极先转折、正极后转折，上行相反，保证正负极永不相交
     const down = ty > sy;
     const xPos = down ? cx+7 : cx, xNeg = down ? cx : cx+7;
-    const dPos = `M${BUS_R} ${sy-RAIL} L${xPos} ${sy-RAIL} L${xPos} ${ty} L${termX+8} ${ty}`;
-    const dNeg = `M${BUS_R} ${sy+RAIL} L${xNeg} ${sy+RAIL} L${xNeg} ${ty+GUN_GAP} L${termX+8} ${ty+GUN_GAP}`;
+    // 拆成横/纵段：横线统一在 h 层、纵线统一在 v 层，交叉处恒为横线在上
+    const segs = [];
+    for (const [xTurn, ySrc, yDst] of [[xPos, sy-RAIL, ty], [xNeg, sy+RAIL, ty+GUN_GAP]]) {
+      segs.push(['h', BUS_R, xTurn, ySrc]);
+      segs.push(['v', xTurn, ySrc, yDst]);
+      segs.push(['h', xTurn, termX+8, yDst]);
+    }
     const layer = faultOuts.has(k) ? 3 : (hi ? 2 : (active ? 1 : 0));
-    wires.push({dPos, dNeg, col, w, op, layer});
+    wires.push({segs, col, w, op, layer});
   }
-  // 按优先级分层绘制：非工作→工作→选中/故障在上，保证工作/选中的功率线连续不被截断
+  // 同层内按优先级绘制：非工作→工作→选中/故障在上，保证工作/选中的功率线连续不被截断
   wires.sort((a,b)=>a.layer-b.layer);
-  for (const o of wires) {
-    // 白色底描边：交叉处自动留白断口，表示交叉不相连（GB/T 4728 / IEC 60617 交叉无连接画法）
-    for (const d of [o.dPos, o.dNeg])
-      el('path', {d, fill:'none', stroke:'#fff', 'stroke-width':o.w+3.2}, g);
-    for (const d of [o.dPos, o.dNeg])
-      el('path', {d, fill:'none', stroke:o.col, 'stroke-width':o.w, 'stroke-opacity':o.op}, g);
+  for (const o of wires) for (const s of o.segs) {
+    if (s[0] === 'h') hLine(s[1], s[2], s[3], o.col, o.w, o.op);
+    else vLine(s[1], s[2], s[3], o.col, o.w, o.op);
   }
 }
 
@@ -750,54 +756,73 @@ function draw() {
   for (const c of Array.from(svg.childNodes)) if (c !== inputsGroup) svg.removeChild(c);
   svg.setAttribute('viewBox', '0 0 2420 1210');
   svg.setAttribute('width', '100%');
+  // 分层画布：背景 → 纵线 → 横线 → 端点 → 文字/热区，保证所有交叉统一横线在上、纵线在下
+  LY = {
+    bg:  el('g', {}, svg),
+    v:   el('g', {}, svg),
+    h:   el('g', {}, svg),
+    dot: el('g', {}, svg),
+    txt: el('g', {}, svg)
+  };
   const selUnit = units.find(u => u.outs.includes(selectedOut));
   const selEdges = new Set();
   if (selUnit) for (const m in allot) if (allot[m].unit === selUnit) for (const e of allot[m].path) selEdges.add(e);
   const selNodes = new Set();
   if (selUnit) { for (const n of selUnit.outNodes) selNodes.add(n); for (const m in allot) if (allot[m].unit === selUnit) selNodes.add(modNode(Number(m))); }
 
-  // ---- PDU' 环间桥接（与每环桥接行同高，实线）----
-  const pg = el('g', {}, svg);
+  // ---- 背景框（先行绘制，位于所有走线之下）----
+  for (let r=0;r<R;r++) {
+    const top = ringTop(r);
+    el('rect', {x:10, y:top-12, width:558, height:292, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, LY.bg);
+  }
+  for (let t=1;t<=10;t++) {
+    const top = termTop(t);
+    el('rect', {x:termX, y:top, width:termW, height:termH, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, LY.bg);
+    el('rect', {x:termX, y:top, width:termW, height:14, rx:6, fill:'#e8edf2'}, LY.bg);
+  }
+
+  // ---- PDU' 环间桥接（与每环桥接行同高，实线；横线在上层、桥接纵线在下层）----
   for (let r=0;r<R;r++) {
     const y = busY(r,6), hot = selNodes.has(N(r,6)), owner = bridgeOwner[N(r,6)];
     const bc = owner !== undefined ? gunCol(owner) : (hot ? COL.sel : COL.off);
     for (const off of [-RAIL, RAIL])
-      el('line', {x1:BUS_R, y1:y+off, x2:PDUEND, y2:y+off, stroke:bc, 'stroke-width':hot?2:1.2}, pg);
-    txt(PDUX+2, y-8, 'B'+(r+1), 8, owner !== undefined ? gunTxt(owner) : (hot?COL.sel:'#888'), 'start', pg);
+      hLine(BUS_R, PDUEND, y+off, bc, hot?2:1.2);
+    txt(PDUX+2, y-8, 'B'+(r+1), 8, owner !== undefined ? gunTxt(owner) : (hot?COL.sel:'#888'), 'start', LY.txt);
   }
   let pi = 0;
   for (const [a,b] of bridgeContacts) {
     const key = 'P_'+a+'_'+b, x = pkX(pi++);
-    drawVSwitch(pg, x, busY(a,6), busY(b,6), key, bpName(a,b), selEdges.has(key), edgeI[key]||0);
+    drawVSwitch(x, busY(a,6), busY(b,6), key, bpName(a,b), selEdges.has(key), edgeI[key]||0);
   }
 
   // ---- 4 个环（纵向堆叠，模块在左，每条母线含正/负双导轨）----
   for (let r=0;r<R;r++) {
-    const g = el('g', {}, svg), top = ringTop(r);
-    el('rect', {x:10, y:top-12, width:558, height:292, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, g);
-    txt(20, top+2, '环'+(r+1)+' (M'+(r*6+1)+'~M'+(r*6+6)+')', 10, '#1f2d3d', 'start', g);
+    const top = ringTop(r);
+    txt(20, top+2, '环'+(r+1)+' (M'+(r*6+1)+'~M'+(r*6+6)+')', 10, '#1f2d3d', 'start', LY.txt);
     for (let j=1;j<=MPR;j++) {
       const y = busY(r,j), node = N(r,j), hot = selNodes.has(node), mod = r*6+j;
       const mFault = faultMods.has(mod), a = allot[mod], work = !!a;
       const modGun = a ? a.outs[0] : null;
       const busCol = mFault ? COL.fault : (work ? gunCol(modGun) : COL.off);
+      HALO = '#fafbfc'; // 环面板底色，留白仅在交叉处断开下层纵线
       for (const off of [-RAIL, RAIL]) {
-        el('line', {x1:BUS_L, y1:y+off, x2:BUS_R, y2:y+off, stroke:busCol, 'stroke-width':hot?2:1.2}, g);
-        el('circle', {cx:BUS_L, cy:y+off, r:2.1, fill:busCol}, g);
-        el('line', {x1:82, y1:y+off, x2:BUS_L, y2:y+off, stroke:busCol, 'stroke-width':1.3}, g);
+        hLine(BUS_L, BUS_R, y+off, busCol, hot?2:1.2);
+        el('circle', {cx:BUS_L, cy:y+off, r:2.1, fill:busCol}, LY.dot);
+        hLine(82, BUS_L, y+off, busCol, 1.3);
       }
-      txt(86, y-RAIL-2, '+', 6.5, '#c62828', 'middle', g);
-      txt(86, y+RAIL+6, '−', 6.5, '#1565c0', 'middle', g);
+      HALO = '#fff';
+      txt(86, y-RAIL-2, '+', 6.5, '#c62828', 'middle', LY.txt);
+      txt(86, y+RAIL+6, '−', 6.5, '#1565c0', 'middle', LY.txt);
       const box = el('rect', {x:16, y:y-14, width:66, height:28, rx:3,
         fill:mFault?COL.faultBg:(work?gunBg(modGun):COL.offBg),
-        stroke:mFault?COL.fault:(work?gunCol(modGun):COL.off), 'stroke-width':work?1.6:1.2}, g);
-      txt(49, y-5, 'M'+mod, 9.5, mFault?COL.fault:'#1f2d3d', 'middle', g);
-      if (a) txt(49, y+4, a.kW.toFixed(0)+'kW/'+a.I.toFixed(0)+'A', 6.6, mFault?COL.fault:gunTxt(modGun), 'middle', g);
-      else txt(49, y+4, '40kW', 6.8, '#888', 'middle', g);
+        stroke:mFault?COL.fault:(work?gunCol(modGun):COL.off), 'stroke-width':work?1.6:1.2}, LY.bg);
+      txt(49, y-5, 'M'+mod, 9.5, mFault?COL.fault:'#1f2d3d', 'middle', LY.txt);
+      if (a) txt(49, y+4, a.kW.toFixed(0)+'kW/'+a.I.toFixed(0)+'A', 6.6, mFault?COL.fault:gunTxt(modGun), 'middle', LY.txt);
+      else txt(49, y+4, '40kW', 6.8, '#888', 'middle', LY.txt);
       const ownK = j<=OPR ? outK(r,j) : null;
       // 第三行标出当前实际服务的终端/枪（借调时与“专→”不同），空闲时显示专属通道
       const serve = a ? ('→'+a.outs.map(outName).join('/')) : (ownK ? ('专→'+outName(ownK)) : '桥接');
-      txt(49, y+11, serve, a?6.4:6.2, a?(mFault?COL.fault:gunTxt(modGun)):(ownK?'#1565c0':'#ad6800'), 'middle', g);
+      txt(49, y+11, serve, a?6.4:6.2, a?(mFault?COL.fault:gunTxt(modGun)):(ownK?'#1565c0':'#ad6800'), 'middle', LY.txt);
       if (a) {
         const tip = el('title', {}, box);
         tip.textContent = 'M'+mod+' 服务 '+a.outs.map(outName).join('/')+' '+a.V.toFixed(0)+'V/'+a.I.toFixed(0)+'A '+a.kW.toFixed(0)+'kW'+(a.path.length?('，经 '+a.path.join(',')):'');
@@ -806,43 +831,43 @@ function draw() {
         const k = ownK, u = units.find(u=>u.outs.includes(k));
         if (u) {
           const gun = u.guns.find(g=>g.k===k);
-          txt(BUS_R-4, y-8, outName(k)+' '+u.V.toFixed(0)+'V/'+gun.I.toFixed(0)+'A', 7.2, faultOuts.has(k)?COL.fault:gunTxt(k), 'end', g);
-        } else txt(BUS_R-4, y-8, outName(k), 7.2, '#888', 'end', g);
-      } else txt(BUS_R-4, y-8, '桥接B'+(r+1), 7.2, '#ad6800', 'end', g);
+          txt(BUS_R-4, y-8, outName(k)+' '+u.V.toFixed(0)+'V/'+gun.I.toFixed(0)+'A', 7.2, faultOuts.has(k)?COL.fault:gunTxt(k), 'end', LY.txt);
+        } else txt(BUS_R-4, y-8, outName(k), 7.2, '#888', 'end', LY.txt);
+      } else txt(BUS_R-4, y-8, '桥接B'+(r+1), 7.2, '#ad6800', 'end', LY.txt);
     }
     for (const [i,j] of ringContacts) {
       const key = 'K'+r+'_'+i+'_'+j, [lo,hi] = kY(r,i,j);
-      drawVSwitch(g, kX(r,i,j), lo, hi, key, 'K'+i+j, selEdges.has(key), edgeI[key]||0);
+      drawVSwitch(kX(r,i,j), lo, hi, key, 'K'+i+j, selEdges.has(key), edgeI[key]||0);
     }
   }
 
   // ---- 输出母线 -> 终端枪 的功率连接线 ----
-  drawOutputWires(svg, selUnit, units);
+  drawOutputWires(selUnit, units);
 
   // ---- 10 个双枪终端（纵向堆叠，右侧需求输入）----
   for (let t=1;t<=10;t++) {
-    const g = el('g', {}, svg), top = termTop(t);
-    el('rect', {x:termX, y:top, width:termW, height:termH, rx:6, fill:'#fafbfc', stroke:'#cdd6e0'}, g);
-    el('rect', {x:termX, y:top, width:termW, height:14, rx:6, fill:'#e8edf2'}, g);
-    txt(termX+termW/2, top+10, '双枪终端 T'+t, 9, '#1f2d3d', 'middle', g);
+    const top = termTop(t);
+    txt(termX+termW/2, top+10, '双枪终端 T'+t, 9, '#1f2d3d', 'middle', LY.txt);
     const u = units.find(u=>u.term===t);
     for (const [gi, k] of [[0,2*t-1],[1,2*t]]) {
       const gun = u ? u.guns.find(g=>g.k===k) : null;
       const py = gunPlusY(t,gi), fk = faultOuts.has(k);
-      txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', g);
+      txt(termX+8, py-9, (gi===0?'A':'B')+'枪', 8.5, fk?COL.fault:'#333', 'start', LY.txt);
       const cur = gun ? gun.I : 0;
-      drawHSwitch(g, termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k), cur);
-      drawHSwitch(g, termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k), cur);
+      HALO = '#fafbfc'; // 终端面板底色，留白压过下层并枪纵线
+      drawHSwitch(termX+8, termX+termW-8, py,   'G'+k+'_p', '+', selUnit&&selUnit.outs.includes(k), cur);
+      drawHSwitch(termX+8, termX+termW-8, py+GUN_GAP, 'G'+k+'_n', '−', selUnit&&selUnit.outs.includes(k), cur);
+      HALO = '#fff';
     }
-    drawMergeContactor(g, t);
+    drawMergeContactor(t);
   }
   // 输入控件只挂载一次，仅同步值/按钮状态
   if (inputsGroup.parentNode !== svg) svg.appendChild(inputsGroup);
   syncInputUI();
 
-  // ---- 模块功率流线 / 桥接功率路径输出（叠加在最上层）----
-  drawModuleFlow(svg, selUnit, allot);
-  drawBridgePowerPath(svg, selUnit, selEdges, selNodes);
+  // ---- 模块功率流线 / 桥接功率路径输出（按横纵分层叠加）----
+  drawModuleFlow(selUnit, allot);
+  drawBridgePowerPath(selUnit, selEdges, selNodes);
 
   // ---- 最右侧调度日志 ----
   drawLog(svg);
