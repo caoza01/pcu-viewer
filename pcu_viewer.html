@@ -156,11 +156,12 @@ function closeConflict(key, swState, allotState) {
   return mx >= DV_SYNC ? mx : 0;
 }
 
-// 日志默认按天保存到本地目录（File System Access API）：每天一个 充电堆日志_YYYY-MM-DD.txt
+// 日志默认保存到本地目录（File System Access API）：以启动时时间戳命名 YYYY-MM-DD_HH-MM-SS.txt
 // 浏览器要求用户手势授权，故首次点击页面时自动选一次目录并记住授权，之后全程自动写入，无需导出
-let logDirHandle = null, logInitDone = false, logWriteQueue = Promise.resolve(), pendingLines = [];
+let logDirHandle = null, logInitDone = false, logWriteQueue = Promise.resolve(), pendingLines = [], logFileName = null;
 const LOG_IDB = 'pcu_log_dir';
-const dayStr = d => { const p = n => String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate()); };
+const tsStr = d => { const p = n => String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'_'+p(d.getHours())+'-'+p(d.getMinutes())+'-'+p(d.getSeconds()); };
 function idbGet() {
   return new Promise(res => {
     const r = indexedDB.open(LOG_IDB, 1);
@@ -192,16 +193,17 @@ async function initAutoLog() {
   if (logInitDone) return;
   logInitDone = true;
   if (await ensureLogDir()) {
+    logFileName = tsStr(new Date()) + '.txt';
     const q = pendingLines; pendingLines = [];
-    for (const it of q) appendDayLog(it.day, it.text);
+    for (const it of q) appendDayLog(it.text);
   }
 }
 document.addEventListener('pointerdown', initAutoLog, {capture:true});
-function appendDayLog(date, text) {
-  if (!logDirHandle || !text) return;
+function appendDayLog(text) {
+  if (!logDirHandle || !logFileName || !text) return;
   logWriteQueue = logWriteQueue.then(async () => {
     try {
-      const fh = await logDirHandle.getFileHandle('充电堆日志_'+date+'.txt', {create:true});
+      const fh = await logDirHandle.getFileHandle(logFileName, {create:true});
       const w = await fh.createWritable({keepExistingData:true});
       await w.seek((await fh.getFile()).size);
       await w.write(text);
@@ -212,11 +214,11 @@ function appendDayLog(date, text) {
 function logLine(msg, kind) {
   const d = new Date(), p = n => String(n).padStart(2,'0');
   const ts = p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
-  const day = dayStr(d), text = ts+'  '+msg+'\n';
-  eventLog.push({ts, day, msg, kind:kind||'info'});
+  const text = ts+'  '+msg+'\n';
+  eventLog.push({ts, msg, kind:kind||'info'});
   if (eventLog.length > 300) eventLog.shift();
-  if (logDirHandle) appendDayLog(day, text);
-  else pendingLines.push({day, text});
+  if (logDirHandle) appendDayLog(text);
+  else pendingLines.push({text});
 }
 function clearLog() { eventLog = []; draw(); }
 function setDispatch(mode) {
