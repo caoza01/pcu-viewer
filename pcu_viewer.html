@@ -772,9 +772,13 @@ function buildInputUI() {
   for (let t=1;t<=10;t++) {
     for (const [gi, k] of [[0, 2*t-1], [1, 2*t]]) {
       const cy = gunPlusY(t, gi) + GUN_GAP/2;
-      const fo = el('foreignObject', {x:INP_X, y:cy - INP_ROW_H/2, width:INP_W, height:INP_ROW_H}, inputsGroup);
+      const preview = t === 1; // 先在第一个终端试显示实际输出电压/电流
+      const h = preview ? 44 : INP_ROW_H;
+      const fo = el('foreignObject', {x:INP_X, y:cy - h/2, width:INP_W, height:h}, inputsGroup);
+      const wrap = document.createElementNS(XHTML, 'div');
+      wrap.setAttribute('style', 'display:flex;flex-direction:column;justify-content:center;height:100%;font-family:Microsoft YaHei,sans-serif');
       const row = document.createElementNS(XHTML, 'div');
-      row.setAttribute('style', 'display:flex;align-items:center;gap:6px;height:100%;padding:0 6px;box-sizing:border-box;font-family:Microsoft YaHei,sans-serif;font-size:13px');
+      row.setAttribute('style', 'display:flex;align-items:center;gap:6px;height:'+(preview?26:34)+'px;padding:0 6px;box-sizing:border-box;font-size:13px');
       const lbl = document.createElementNS(XHTML, 'span');
       lbl.textContent = outGun(k) + ' ';
       lbl.setAttribute('style', 'width:16px;flex:none;color:#444;font-weight:bold');
@@ -790,8 +794,15 @@ function buildInputUI() {
       const btn = document.createElementNS(XHTML, 'button');
       btn.onclick = () => toggleRun(k);
       row.append(lbl, V, I, btn);
-      fo.appendChild(row);
-      inputUI[k] = {V, I, btn};
+      wrap.appendChild(row);
+      let actual = null;
+      if (preview) {
+        actual = document.createElementNS(XHTML, 'span');
+        actual.setAttribute('style', 'padding:0 6px;font-size:11px;color:#333');
+        wrap.appendChild(actual);
+      }
+      fo.appendChild(wrap);
+      inputUI[k] = {V, I, btn, actual};
     }
   }
 }
@@ -805,6 +816,11 @@ function syncInputUI() {
     ui.btn.setAttribute('style', 'min-width:52px;flex:none;padding:4px 10px;font-size:12px;border-radius:4px;cursor:pointer;font-family:Microsoft YaHei,sans-serif;' +
       (run ? 'border:1px solid '+COL.fault+';background:'+COL.faultBg+';color:'+COL.fault
            : 'border:1px solid '+COL.work+';background:'+COL.workBg+';color:#1b5e20'));
+    if (ui.actual) {
+      const u = units.find(u=>u.outs.includes(k));
+      const outV = u ? u.V : 0, outI = u ? u.got*u.perI : 0;
+      ui.actual.textContent = '实际 '+outV.toFixed(0)+'V / '+outI.toFixed(0)+'A';
+    }
   }
 }
 
